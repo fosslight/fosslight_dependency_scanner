@@ -1897,17 +1897,24 @@ class Pypi(PackageManager):
         return
 
     def _resolve_installed_package_license(self, metadata, oss_init_name, version):
-        """Resolve license using priority: license_expression > license > classifier > license_file.
+        """Resolve license using priority:
+        license_expression > license (simple value) > classifier > license_file > license (full text).
 
-        SPDX values (license_expression per PEP 639, then the license field) are more
-        authoritative than the human-facing 'License :: OSI Approved ::' classifier, so
-        classifiers are only consulted when neither SPDX field is present.
+        license_expression (PEP 639) and a simple license field value are authoritative
+        SPDX data. A multi-line license field, however, usually carries the full license
+        text and often the licenses of bundled C libraries (e.g. numpy's wheel METADATA
+        mixes BSD-3-Clause with GPL text from libgfortran), which askalono can
+        misattribute. So the multi-line text is only consulted as a last resort, after
+        the human-facing 'License :: OSI Approved ::' classifier and bundled license
+        files.
         """
         license_info = check_UNKNOWN(metadata.get('license_expression', ''))
         if not license_info:
             license_info = check_UNKNOWN(metadata.get('license', ''))
             if '\n' in license_info or '\r' in license_info:
-                license_info = check_UNKNOWN(check_license_name(license_info))
+                # Full license text: too risky to trust alone (bundled library
+                # licenses can crowd out the package's own license). Defer it.
+                license_info = ''
         if not license_info:
             classifiers = metadata.get('classifier', [])
             license_classifiers = [c for c in classifiers if c.startswith('License ::')]
@@ -1929,6 +1936,11 @@ class Pypi(PackageManager):
             )
             if license_info_list:
                 license_info = ','.join(license_info_list)
+        if not license_info:
+            # Last resort: run askalono over the full license text field.
+            full_text = check_UNKNOWN(metadata.get('license', ''))
+            if full_text and ('\n' in full_text or '\r' in full_text):
+                license_info = check_UNKNOWN(check_license_name(full_text))
         license_name = check_UNKNOWN(license_info)
         if license_name:
             license_name = license_name.replace(';', ',')
