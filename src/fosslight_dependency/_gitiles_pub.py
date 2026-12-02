@@ -201,7 +201,8 @@ def gitiles_pub_dependencies(input_dir):
 
 @contextmanager
 def preserve_pub_files(root):
-    files = [root / name for name in ('pubspec_overrides.yaml', 'pubspec.lock', '.flutter-plugins', '.flutter-plugins-dependencies')]
+    files = [root / name for name in ('pubspec_overrides.yaml', 'pubspec.lock',
+                                      '.flutter-plugins', '.flutter-plugins-dependencies')]
     if any(path.is_symlink() for path in files):
         raise ValueError('Refusing to replace a symlinked Pub configuration file.')
     backup_dir = Path(tempfile.mkdtemp(prefix='.fosslight_pub_backup_', dir=root))
