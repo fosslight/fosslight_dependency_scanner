@@ -41,14 +41,16 @@ class Pub(PackageManager):
 
     def restore_cwd(self):
         context = getattr(self, '_gitiles_context', None)
-        if context is not None:
-            self._gitiles_context = None
-            context.__exit__(None, None, None)
-        if self.cur_path and os.path.isdir(self.cur_path):
-            try:
-                os.chdir(self.cur_path)
-            except OSError as e:
-                logger.warning(f"Failed to restore working directory to {self.cur_path}: {e}")
+        try:
+            if context is not None:
+                self._gitiles_context = None
+                context.__exit__(None, None, None)
+        finally:
+            if self.cur_path and os.path.isdir(self.cur_path):
+                try:
+                    os.chdir(self.cur_path)
+                except OSError as e:
+                    logger.warning(f"Failed to restore working directory to {self.cur_path}: {e}")
 
     def run_plugin(self):
         if not os.path.exists(const.SUPPORT_PACKAGE.get(self.package_manager_name)):
