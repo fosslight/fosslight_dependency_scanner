@@ -4,7 +4,7 @@
 
 from contextlib import contextmanager
 import logging
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import tarfile
 import tempfile
@@ -58,6 +58,28 @@ def _repository(git, host):
     return repo, git
 
 
+def _extract_archive(source, destination, members):
+    if hasattr(tarfile, 'data_filter'):
+        source.extractall(destination, members=members, filter='data')
+        return
+
+    # Older Python: copy only file data into the private extraction directory.
+    for member in members:
+        path = PurePosixPath(member.name)
+        if (path.is_absolute() or '..' in path.parts or '\\' in member.name or ':' in member.name
+                or any(part.endswith(('.', ' ')) or PureWindowsPath(part).is_reserved() for part in path.parts)):
+            raise tarfile.TarError('Unsafe Gitiles archive path.')
+        target = destination.joinpath(*path.parts)
+        if member.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif member.isfile():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.extractfile(member) as content, target.open('xb') as output:
+                shutil.copyfileobj(content, output)
+        else:
+            raise tarfile.TarError('Unsupported Gitiles archive member type.')
+
+
 def _download_archive(url, destination, credentials):
     host, user, password = credentials
     anonymous_url = url.replace('/a/plugins/gitiles/', '/plugins/gitiles/', 1)
@@ -104,9 +126,11 @@ def _download_archive(url, destination, credentials):
                         try:
                             with tarfile.open(fileobj=output, mode='r:gz') as source:
                                 members = source.getmembers()
+                                if any(member.size < 0 for member in members):
+                                    raise tarfile.TarError('Invalid Gitiles archive member size.')
                                 if sum(member.size for member in members) > MAX_ARCHIVE_SIZE:
                                     raise ValueError('Gitiles archive exceeds the extraction size limit.')
-                                source.extractall(destination, members=members, filter='data')
+                                _extract_archive(source, destination, members)
                         except tarfile.TarError:
                             raise ValueError('Gitiles response is not a safe tar.gz archive (possibly a login page).') from None
                     logger.info(f'[Git download] success host={host} authenticated_http=200 bytes={size} url={log_url}')
@@ -128,8 +152,7 @@ def gitiles_pub_dependencies(input_dir):
     manifest = _read_yaml(root / 'pubspec.yaml')
     override_file = root / 'pubspec_overrides.yaml'
     overrides_doc = _read_yaml(override_file)
-    root_overrides = dict(manifest.get('dependency_overrides') or {})
-    root_overrides.update(overrides_doc.get('dependency_overrides') or {})
+    root_overrides = overrides_doc.get('dependency_overrides', manifest.get('dependency_overrides')) or {}
     dependencies = dict(manifest.get('dependencies') or {})
     dependencies.update(manifest.get('dev_dependencies') or {})
     dependencies.update(root_overrides)
