@@ -61,6 +61,7 @@ def _repository(git, host):
 def _download_archive(url, destination, credentials):
     host, user, password = credentials
     anonymous_url = url.replace('/a/plugins/gitiles/', '/plugins/gitiles/', 1)
+    log_url = urlsplit(url)._replace(query='', fragment='').geturl()
     try:
         with requests.Session() as probe:
             # Explicit no-op auth prevents .netrc from authenticating the public-access probe.
@@ -71,10 +72,10 @@ def _download_archive(url, destination, credentials):
                 if response.status_code in (401, 403):
                     public_access = 'no (authentication required by endpoint; repository visibility unverified)'
                 logger.info(f'[Git download] host={host} public_access={public_access} '
-                            f'anonymous_http={response.status_code} authentication=HTTP Basic url={url}')
+                            f'anonymous_http={response.status_code} authentication=HTTP Basic url={log_url}')
     except requests.RequestException:
         logger.info(f'[Git download] host={host} public_access=unknown anonymous_request=failed '
-                    f'authentication=HTTP Basic url={url}')
+                    f'authentication=HTTP Basic url={log_url}')
     try:
         with requests.Session() as session:
             for _ in range(6):
@@ -87,9 +88,10 @@ def _download_archive(url, destination, credentials):
                                 or parsed.port not in (None, 443) or parsed.username or parsed.password):
                             raise ValueError('Refusing Gitiles redirect outside the authenticated HTTPS host.')
                         url = target
+                        log_url = parsed._replace(query='', fragment='').geturl()
                         continue
                     if response.status_code != 200:
-                        logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={url}')
+                        logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={log_url}')
                         raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
                     with tempfile.TemporaryFile() as output:
                         size = 0
@@ -107,7 +109,7 @@ def _download_archive(url, destination, credentials):
                                 source.extractall(destination, members=members, filter='data')
                         except tarfile.TarError:
                             raise ValueError('Gitiles response is not a safe tar.gz archive (possibly a login page).') from None
-                    logger.info(f'[Git download] success host={host} authenticated_http=200 bytes={size} url={url}')
+                    logger.info(f'[Git download] success host={host} authenticated_http=200 bytes={size} url={log_url}')
                     return
             raise ValueError('Too many Gitiles archive redirects.')
     except requests.RequestException:
@@ -189,43 +191,57 @@ def gitiles_pub_dependencies(input_dir):
             yield {}
             return
 
-        # Keep user manifests, lock and Dart configuration byte-for-byte intact even on failure.
-        files = [override_file, root / 'pubspec.lock', root / '.flutter-plugins', root / '.flutter-plugins-dependencies']
-        if any(path.is_symlink() for path in files):
-            raise ValueError('Refusing to replace a symlinked Pub configuration file.')
-        originals = {path: path.read_bytes() if path.exists() else None for path in files}
-        dart_tool = root / '.dart_tool'
-        backup = None
-        if dart_tool.exists() or dart_tool.is_symlink():
-            backup = Path(tempfile.mkdtemp(prefix='.fosslight_dart_backup_', dir=root)) / '.dart_tool'
-            try:
-                dart_tool.rename(backup)
-            except OSError:
-                backup.parent.rmdir()
-                raise
-        try:
+        with preserve_pub_files(root):
             updated = dict(root_overrides)
             updated.update({name: {'path': info['path']} for name, info in packages.items()})
             overrides_doc['dependency_overrides'] = updated
             override_file.write_text(yaml.safe_dump(overrides_doc, sort_keys=False), encoding='utf-8')
             yield packages
-        finally:
+
+
+@contextmanager
+def preserve_pub_files(root):
+    files = [root / name for name in ('pubspec_overrides.yaml', 'pubspec.lock', '.flutter-plugins', '.flutter-plugins-dependencies')]
+    if any(path.is_symlink() for path in files):
+        raise ValueError('Refusing to replace a symlinked Pub configuration file.')
+    backup_dir = Path(tempfile.mkdtemp(prefix='.fosslight_pub_backup_', dir=root))
+    dart_tool = root / '.dart_tool'
+    dart_backup = backup_dir / dart_tool.name
+    try:
+        for path in files:
+            if path.exists():
+                shutil.copy2(path, backup_dir / path.name)
+        if dart_tool.exists() or dart_tool.is_symlink():
+            dart_tool.rename(dart_backup)
+    except OSError:
+        shutil.rmtree(backup_dir)
+        raise
+    try:
+        yield
+    finally:
+        failed = []
+        for path in files:
+            backup = backup_dir / path.name
             try:
-                for path, content in originals.items():
-                    if content is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        path.write_bytes(content)
-            finally:
-                try:
-                    if dart_tool.is_symlink():
-                        dart_tool.unlink()
-                    elif dart_tool.exists():
-                        shutil.rmtree(dart_tool)
-                    if backup is not None:
-                        backup.rename(dart_tool)
-                        backup.parent.rmdir()
-                except OSError:
-                    if backup is not None and (backup.exists() or backup.is_symlink()):
-                        logger.error(f'Could not restore Dart configuration; backup retained at {backup}')
-                    raise
+                if not backup.exists():
+                    path.unlink(missing_ok=True)
+                elif not path.is_symlink() and path.is_file() and path.read_bytes() == backup.read_bytes():
+                    backup.unlink()
+                else:
+                    backup.replace(path)
+            except OSError:
+                failed.append(path.name)
+        try:
+            if dart_tool.is_symlink():
+                dart_tool.unlink()
+            elif dart_tool.exists():
+                shutil.rmtree(dart_tool)
+            if dart_backup.exists() or dart_backup.is_symlink():
+                dart_backup.rename(dart_tool)
+        except OSError:
+            failed.append(dart_tool.name)
+        if failed:
+            message = f'Could not restore Pub configuration ({", ".join(failed)}); recovery directory: {backup_dir}'
+            logger.error(message)
+            raise OSError(message)
+        backup_dir.rmdir()
