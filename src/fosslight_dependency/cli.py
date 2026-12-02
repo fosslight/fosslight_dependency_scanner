@@ -8,6 +8,7 @@ import sys
 import argparse
 import shutil
 import fosslight_dependency.constant as const
+from fosslight_dependency._gitiles_auth import gitiles_auth, parse_gitiles_auth
 from fosslight_dependency._help import print_version, print_help_msg
 from fosslight_dependency.run_dependency_scanner import run_dependency_scanner, _PKG_NAME
 
@@ -65,6 +66,9 @@ def main():
     parser.add_argument('--notice', action='store_true', required=False)
     parser.add_argument('-r', '--recursive', action='store_true', required=False)
     parser.add_argument('--runtime-config', nargs=1, type=str, required=False)
+    parser.add_argument('-dw', '--git-ssh-auth', dest='gitiles_auth', type=parse_gitiles_auth,
+                        metavar='USER|DOMAIN|AUTH_KEY',
+                        help='Pub Gitiles HTTPS credentials; CLI values are visible in shell history/process lists')
 
     args = parser.parse_args()
 
@@ -118,9 +122,10 @@ def main():
     if args.runtime_config:  # --runtime-config option
         runtime_config = ''.join(args.runtime_config)
 
-    run_dependency_scanner(package_manager, input_dir, output_dir, pip_activate_cmd, pip_deactivate_cmd,
-                           output_custom_dir, app_name, github_token, format, direct, path_to_exclude,
-                           graph_path, graph_size, recursive, runtime_config=runtime_config)
+    with gitiles_auth(args.gitiles_auth):
+        run_dependency_scanner(package_manager, input_dir, output_dir, pip_activate_cmd, pip_deactivate_cmd,
+                               output_custom_dir, app_name, github_token, format, direct, path_to_exclude,
+                               graph_path, graph_size, recursive, runtime_config=runtime_config)
 
 
 if __name__ == '__main__':

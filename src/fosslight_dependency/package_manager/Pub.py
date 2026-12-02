@@ -16,6 +16,7 @@ from fosslight_dependency._package_manager import PackageManager
 from fosslight_dependency._package_manager import get_url_to_purl, check_license_name
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_util.oss_item import OssItem
+from fosslight_dependency._gitiles_pub import gitiles_pub_dependencies
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 
@@ -31,12 +32,18 @@ class Pub(PackageManager):
         self.pkg_source_list = {}
         self.name_version_dict = {}
         self.pkg_details = {}
+        self.gitiles_packages = {}
+        self._gitiles_context = None
         self.append_input_package_list_file(const.SUPPORT_PACKAGE.get(self.package_manager_name))
 
     def __del__(self):
         self.restore_cwd()
 
     def restore_cwd(self):
+        context = getattr(self, '_gitiles_context', None)
+        if context is not None:
+            self._gitiles_context = None
+            context.__exit__(None, None, None)
         if self.cur_path and os.path.isdir(self.cur_path):
             try:
                 os.chdir(self.cur_path)
@@ -129,11 +136,15 @@ class Pub(PackageManager):
     def get_package_info_from_cache(self, package_name, version, pkg_source='hosted', pkg_with_version=None):
         try:
             package_dir = None
+            if package_name in self.gitiles_packages:
+                package_dir = self.gitiles_packages[package_name]['path']
             pub_cache_dir = os.environ.get('PUB_CACHE')
             if not pub_cache_dir:
                 pub_cache_dir = os.path.join(Path.home(), '.pub-cache')
 
-            if pkg_source == 'hosted':
+            if package_dir:
+                pass
+            elif pkg_source == 'hosted':
                 package_dir = os.path.join(
                     pub_cache_dir,
                     'hosted',
@@ -267,7 +278,11 @@ class Pub(PackageManager):
                 else:
                     oss_item.homepage = ''
                 local_path_comment = ''
-                if pkg_source == 'hosted':
+                if pkg_name in self.gitiles_packages:
+                    archive_info = self.gitiles_packages[pkg_name]
+                    oss_item.download_location = archive_info['archive_url']
+                    oss_item.comment = f"git package (Gitiles ref: {archive_info['ref']})"
+                elif pkg_source == 'hosted':
                     oss_item.download_location = f"{self.dn_url}{pkg_name}/versions/{version}"
                 elif pkg_source == 'git':
                     if pkg_with_version in self.pkg_details:
@@ -328,6 +343,23 @@ class Pub(PackageManager):
         self.total_dep_list = list(set(self.total_dep_list))
 
     def parse_direct_dependencies(self):
+        try:
+            if not (os.path.exists('tmp_deps.json') and os.path.exists('tmp_no_dev_deps.txt')):
+                context = gitiles_pub_dependencies(self.input_dir)
+                self.gitiles_packages = context.__enter__()
+                self._gitiles_context = context
+            success = self._parse_direct_dependencies()
+            if not success:
+                self.restore_cwd()
+            return success
+        except BaseException as error:
+            self.restore_cwd()
+            if not isinstance(error, Exception):
+                raise
+            logger.error(f'Failed to prepare Gitiles Pub dependencies: {error}')
+            return False
+
+    def _parse_direct_dependencies(self):
         self.direct_dep = True
         tmp_pub_deps_file = 'tmp_deps.json'
         tmp_no_dev_deps_file = 'tmp_no_dev_deps.txt'

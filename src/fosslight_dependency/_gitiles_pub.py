@@ -1,0 +1,231 @@
+# Copyright (c) 2026 LG Electronics Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Resolve authenticated Gitiles packages without changing the source manifest."""
+
+from contextlib import contextmanager
+import logging
+from pathlib import Path, PurePosixPath
+import shutil
+import tarfile
+import tempfile
+from urllib.parse import quote, urlsplit
+
+import requests
+import yaml
+from fosslight_util.constant import LOGGER_NAME
+from fosslight_dependency._gitiles_auth import gitiles_credentials
+
+logger = logging.getLogger(LOGGER_NAME)
+MAX_ARCHIVE_SIZE = 512 * 1024 * 1024
+
+
+def _read_yaml(path):
+    if not path.exists():
+        return {}
+    data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f'Expected YAML mapping: {path.name}')
+    return data
+
+
+def _repository(git, host):
+    if isinstance(git, str):
+        git = {'url': git}
+    if not isinstance(git, dict) or not isinstance(git.get('url'), str):
+        return None
+    url = git['url']
+    if '://' not in url:
+        authority, separator, path = url.partition(':')
+        if not separator or authority.rsplit('@', 1)[-1].lower() != host.lower():
+            return None
+        url = f'ssh://{authority}/{path}'
+    parsed = urlsplit(url)
+    if parsed.hostname != host.lower():
+        return None
+    if parsed.scheme not in ('ssh', 'https') or parsed.query or parsed.fragment:
+        raise ValueError('Gitiles dependencies require an SSH or HTTPS repository URL.')
+    repo = parsed.path.strip('/')
+    if repo.startswith('a/'):
+        repo = repo[2:]
+    if repo.startswith('plugins/gitiles/'):
+        repo = repo[len('plugins/gitiles/'):]
+    if repo.startswith('a/'):
+        repo = repo[2:]
+    if repo.endswith('.git'):
+        repo = repo[:-4]
+    if not repo or any(part in ('', '.', '..') for part in repo.split('/')):
+        raise ValueError('Invalid Gitiles repository path.')
+    return repo, git
+
+
+def _download_archive(url, destination, credentials):
+    host, user, password = credentials
+    anonymous_url = url.replace('/a/plugins/gitiles/', '/plugins/gitiles/', 1)
+    try:
+        with requests.Session() as probe:
+            # Explicit no-op auth prevents .netrc from authenticating the public-access probe.
+            with probe.get(anonymous_url, auth=lambda request: request, stream=True,
+                           allow_redirects=False, timeout=(15, 30)) as response:
+                prefix = next(response.iter_content(2), b'') if response.status_code == 200 else b''
+                public_access = 'yes' if response.status_code == 200 and prefix.startswith(b'\x1f\x8b') else 'unknown'
+                if response.status_code in (401, 403):
+                    public_access = 'no (authentication required by endpoint; repository visibility unverified)'
+                logger.info(f'[Git download] host={host} public_access={public_access} '
+                            f'anonymous_http={response.status_code} authentication=HTTP Basic url={url}')
+    except requests.RequestException:
+        logger.info(f'[Git download] host={host} public_access=unknown anonymous_request=failed '
+                    f'authentication=HTTP Basic url={url}')
+    try:
+        with requests.Session() as session:
+            for _ in range(6):
+                with session.get(url, auth=(user, password), stream=True,
+                                 allow_redirects=False, timeout=(15, 120)) as response:
+                    if response.is_redirect:
+                        target = requests.compat.urljoin(url, response.headers['Location'])
+                        parsed = urlsplit(target)
+                        if (parsed.scheme != 'https' or parsed.hostname != host.lower()
+                                or parsed.port not in (None, 443) or parsed.username or parsed.password):
+                            raise ValueError('Refusing Gitiles redirect outside the authenticated HTTPS host.')
+                        url = target
+                        continue
+                    if response.status_code != 200:
+                        logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={url}')
+                        raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
+                    with tempfile.TemporaryFile() as output:
+                        size = 0
+                        for chunk in response.iter_content(65536):
+                            size += len(chunk)
+                            if size > MAX_ARCHIVE_SIZE:
+                                raise ValueError('Gitiles archive exceeds the download size limit.')
+                            output.write(chunk)
+                        output.seek(0)
+                        try:
+                            with tarfile.open(fileobj=output, mode='r:gz') as source:
+                                members = source.getmembers()
+                                if sum(member.size for member in members) > MAX_ARCHIVE_SIZE:
+                                    raise ValueError('Gitiles archive exceeds the extraction size limit.')
+                                source.extractall(destination, members=members, filter='data')
+                        except tarfile.TarError:
+                            raise ValueError('Gitiles response is not a safe tar.gz archive (possibly a login page).') from None
+                    logger.info(f'[Git download] success host={host} authenticated_http=200 bytes={size} url={url}')
+                    return
+            raise ValueError('Too many Gitiles archive redirects.')
+    except requests.RequestException:
+        # Do not propagate server response text or request credentials into scanner logs.
+        raise ValueError('Gitiles HTTPS request failed; check authentication, TLS and network access.') from None
+
+
+@contextmanager
+def gitiles_pub_dependencies(input_dir):
+    credentials = gitiles_credentials.get()
+    if not credentials:
+        yield {}
+        return
+    host = credentials[0]
+    root = Path(input_dir).resolve()
+    manifest = _read_yaml(root / 'pubspec.yaml')
+    override_file = root / 'pubspec_overrides.yaml'
+    overrides_doc = _read_yaml(override_file)
+    root_overrides = dict(manifest.get('dependency_overrides') or {})
+    root_overrides.update(overrides_doc.get('dependency_overrides') or {})
+    dependencies = dict(manifest.get('dependencies') or {})
+    dependencies.update(manifest.get('dev_dependencies') or {})
+    dependencies.update(root_overrides)
+    locked = _read_yaml(root / 'pubspec.lock').get('packages', {})
+
+    with tempfile.TemporaryDirectory(prefix='fosslight_gitiles_') as directory:
+        temporary = Path(directory)
+        archives = {}
+        packages = {}
+        pending = list(dependencies.items())
+        while pending:
+            name, specification = pending.pop(0)
+            if name in dependencies:
+                specification = dependencies[name]
+            if not isinstance(specification, dict):
+                continue
+            repository = _repository(specification.get('git'), host)
+            if repository is None:
+                continue
+            repo, git = repository
+            ref = str(git.get('ref') or 'HEAD')
+            lock = locked.get(name, {})
+            desc = lock.get('description', {})
+            if (lock.get('source') == 'git' and isinstance(desc, dict)
+                    and desc.get('url') == git['url'] and (desc.get('ref') or 'HEAD') == (git.get('ref') or 'HEAD')
+                    and PurePosixPath(desc.get('path') or '.') == PurePosixPath(git.get('path') or '.')
+                    and desc.get('resolved-ref')):
+                ref = str(desc['resolved-ref'])
+            key = (repo, ref)
+            if name in packages:
+                previous = packages[name]
+                if (previous['repository'] != repo or previous['ref'] != ref
+                        or previous['subpath'] != str(PurePosixPath(git.get('path') or '.'))):
+                    raise ValueError(f'Conflicting Gitiles references for package: {name}; use dependency_overrides.')
+                continue
+            # Gerrit requires /a/ for HTTP password authentication on plugin routes.
+            archive_url = f'https://{host}/a/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
+            if key not in archives:
+                destination = temporary / str(len(archives))
+                destination.mkdir()
+                logger.info(f'Download Gitiles archive: {archive_url}')
+                _download_archive(archive_url, destination, credentials)
+                archives[key] = destination
+            destination = archives[key]
+            subpath = PurePosixPath(str(git.get('path') or '.'))
+            if subpath.is_absolute() or '..' in subpath.parts:
+                raise ValueError('Gitiles package path must remain inside the archive.')
+            package_dir = (destination / str(subpath)).resolve()
+            if not package_dir.is_relative_to(destination.resolve()):
+                raise ValueError('Gitiles package path escapes the archive.')
+            package_manifest = _read_yaml(package_dir / 'pubspec.yaml')
+            if package_manifest.get('name') != name:
+                raise ValueError(f'Gitiles archive does not contain the requested package: {name}')
+            packages[name] = {'path': str(package_dir), 'url': git['url'], 'archive_url': archive_url,
+                              'ref': ref, 'repository': repo, 'subpath': str(subpath)}
+            pending.extend((package_manifest.get('dependencies') or {}).items())
+
+        if not packages:
+            yield {}
+            return
+
+        # Keep user manifests, lock and Dart configuration byte-for-byte intact even on failure.
+        files = [override_file, root / 'pubspec.lock', root / '.flutter-plugins', root / '.flutter-plugins-dependencies']
+        if any(path.is_symlink() for path in files):
+            raise ValueError('Refusing to replace a symlinked Pub configuration file.')
+        originals = {path: path.read_bytes() if path.exists() else None for path in files}
+        dart_tool = root / '.dart_tool'
+        backup = None
+        if dart_tool.exists() or dart_tool.is_symlink():
+            backup = Path(tempfile.mkdtemp(prefix='.fosslight_dart_backup_', dir=root)) / '.dart_tool'
+            try:
+                dart_tool.rename(backup)
+            except OSError:
+                backup.parent.rmdir()
+                raise
+        try:
+            updated = dict(root_overrides)
+            updated.update({name: {'path': info['path']} for name, info in packages.items()})
+            overrides_doc['dependency_overrides'] = updated
+            override_file.write_text(yaml.safe_dump(overrides_doc, sort_keys=False), encoding='utf-8')
+            yield packages
+        finally:
+            try:
+                for path, content in originals.items():
+                    if content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(content)
+            finally:
+                try:
+                    if dart_tool.is_symlink():
+                        dart_tool.unlink()
+                    elif dart_tool.exists():
+                        shutil.rmtree(dart_tool)
+                    if backup is not None:
+                        backup.rename(dart_tool)
+                        backup.parent.rmdir()
+                except OSError:
+                    if backup is not None and (backup.exists() or backup.is_symlink()):
+                        logger.error(f'Could not restore Dart configuration; backup retained at {backup}')
+                    raise

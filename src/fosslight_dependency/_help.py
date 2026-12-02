@@ -50,6 +50,9 @@ _HELP_MESSAGE_DEPENDENCY = f"""
     --direct <True|False>        Print direct/transitive dependency type
                                  Choose True or False (default: True)
     --notice                     Print the open source license notice text
+    -dw '<USER|DOMAIN|AUTH_KEY>'
+                                 Pub: download matching-host Gitiles archives over HTTPS.
+                                 Quote the value; credentials can appear in history/process lists.
 
     🔧 Package Manager Specific Options
     ────────────────────────────────────────────────────────────────────
