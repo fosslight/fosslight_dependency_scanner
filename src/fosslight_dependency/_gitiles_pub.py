@@ -1,14 +1,15 @@
 # Copyright (c) 2026 LG Electronics Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Resolve authenticated Gitiles packages without changing the source manifest."""
+"""Resolve authenticated Git packages without changing the source manifest."""
 
 from contextlib import contextmanager
 import logging
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import shutil
 import tarfile
 import tempfile
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 import yaml
@@ -28,7 +29,7 @@ def _read_yaml(path):
     return data
 
 
-def _repository(git, host):
+def _repository(git):
     if isinstance(git, str):
         git = {'url': git}
     if not isinstance(git, dict) or not isinstance(git.get('url'), str):
@@ -36,16 +37,25 @@ def _repository(git, host):
     url = git['url']
     if '://' not in url:
         authority, separator, path = url.partition(':')
-        if not separator or authority.rsplit('@', 1)[-1].lower() != host.lower():
+        host = authority.rsplit('@', 1)[-1].lower()
+        if not separator:
             return None
         url = f'ssh://{authority}/{path}'
     parsed = urlsplit(url)
-    if parsed.hostname != host.lower():
-        return None
+    host = (parsed.hostname or '').lower()
+    if not host or parsed.password:
+        raise ValueError('Git dependency URL must have a host and must not embed a password.')
+    if parsed.scheme == 'https' and parsed.port not in (None, 443):
+        raise ValueError('Git dependency HTTPS URLs must use the standard port.')
     if parsed.scheme not in ('ssh', 'https') or parsed.query or parsed.fragment:
-        raise ValueError('Gitiles dependencies require an SSH or HTTPS repository URL.')
+        raise ValueError('Git dependencies require an SSH or HTTPS repository URL.')
     repo = parsed.path.strip('/')
-    if parsed.scheme == 'https':
+    if host == 'github.com':
+        if repo.endswith('.git'):
+            repo = repo[:-4]
+        if len(repo.split('/')) != 2:
+            raise ValueError('GitHub dependencies must use an owner/repository URL.')
+    elif parsed.scheme == 'https':
         if repo.startswith('a/plugins/gitiles/'):
             repo = repo[len('a/plugins/gitiles/'):]
         elif repo.startswith('plugins/gitiles/'):
@@ -56,7 +66,7 @@ def _repository(git, host):
         repo = repo[:-4]
     if not repo or any(part in ('', '.', '..') for part in repo.split('/')):
         raise ValueError('Invalid Gitiles repository path.')
-    return repo, git
+    return host, repo, git
 
 
 def _extract_archive(source, destination, members):
@@ -142,13 +152,92 @@ def _download_archive(url, destination, credentials):
         raise ValueError('Gitiles HTTPS request failed; check authentication, TLS and network access.') from None
 
 
+def _github_request(session, url, credentials, stream=False):
+    user, token = credentials
+    return session.get(url, auth=(user, token), stream=stream, allow_redirects=False,
+                       headers={'Accept': 'application/vnd.github+json',
+                                'X-GitHub-Api-Version': '2022-11-28'}, timeout=(15, 120 if stream else 30))
+
+
+def _github_resolved_commit(repository, ref, credentials):
+    try:
+        with requests.Session() as session:
+            if ref == 'HEAD':
+                repository_url = f'https://api.github.com/repos/{quote(repository, safe="/")}'
+                with _github_request(session, repository_url, credentials) as response:
+                    if response.status_code != 200:
+                        raise ValueError(f'GitHub repository lookup failed (HTTP {response.status_code}).')
+                    ref = response.json().get('default_branch')
+                    if not isinstance(ref, str) or not ref:
+                        raise ValueError('GitHub repository response has no default branch.')
+            url = f'https://api.github.com/repos/{quote(repository, safe="/")}/commits/{quote(ref, safe="")}'
+            with _github_request(session, url, credentials) as response:
+                if response.status_code != 200:
+                    raise ValueError(f'GitHub commit lookup failed (HTTP {response.status_code}).')
+                commit = response.json().get('sha')
+                if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', commit):
+                    raise ValueError('GitHub commit response has an invalid SHA.')
+                return commit.lower()
+    except requests.RequestException:
+        raise ValueError('GitHub API request failed; check PAT permissions and network access.') from None
+
+
+def _download_github_archive(repository, ref, destination, credentials):
+    url = f'https://api.github.com/repos/{quote(repository, safe="/")}/tarball/{quote(ref, safe="")}'
+    try:
+        with requests.Session() as session:
+            response = _github_request(session, url, credentials, stream=True)
+            if response.is_redirect:
+                target = requests.compat.urljoin(url, response.headers.get('Location', ''))
+                parsed = urlsplit(target)
+                if parsed.scheme != 'https' or parsed.hostname != 'codeload.github.com' or parsed.username or parsed.password:
+                    response.close()
+                    raise ValueError('Refusing GitHub archive redirect outside codeload.github.com.')
+                response.close()
+                response = session.get(target, auth=lambda request: request, stream=True,
+                                       allow_redirects=False, timeout=(15, 120))
+            with response:
+                if response.status_code != 200:
+                    raise ValueError(f'GitHub archive download failed (HTTP {response.status_code}).')
+                with tempfile.TemporaryFile() as output:
+                    size = 0
+                    for chunk in response.iter_content(65536):
+                        size += len(chunk)
+                        if size > MAX_ARCHIVE_SIZE:
+                            raise ValueError('GitHub archive exceeds the download size limit.')
+                        output.write(chunk)
+                    output.seek(0)
+                    try:
+                        with tarfile.open(fileobj=output, mode='r:gz') as source:
+                            members = source.getmembers()
+                            if any(member.size < 0 for member in members):
+                                raise tarfile.TarError('Invalid GitHub archive member size.')
+                            if sum(member.size for member in members) > MAX_ARCHIVE_SIZE:
+                                raise ValueError('GitHub archive exceeds the extraction size limit.')
+                            roots = {PurePosixPath(member.name).parts[0] for member in members
+                                     if PurePosixPath(member.name).parts}
+                            if len(roots) != 1:
+                                raise tarfile.TarError('Unexpected GitHub archive layout.')
+                            root_name = roots.pop()
+                            _extract_archive(source, destination, members)
+                    except tarfile.TarError:
+                        raise ValueError('GitHub response is not a safe tar.gz archive.') from None
+            root = destination / unquote(root_name)
+            if not root.is_dir():
+                raise ValueError('GitHub archive has no repository root directory.')
+            logger.info(f'[GitHub download] success repository={repository} ref={ref} bytes={size}')
+            return root
+    except requests.RequestException:
+        raise ValueError('GitHub archive request failed; check PAT permissions and network access.') from None
+
+
 @contextmanager
 def gitiles_pub_dependencies(input_dir):
     credentials = gitiles_credentials.get()
-    if credentials is None or credentials == 'skip':
+    if credentials is None:
         yield {}
         return
-    host = credentials[0]
+    user, token = credentials
     root = Path(input_dir).resolve()
     manifest = _read_yaml(root / 'pubspec.yaml')
     override_file = root / 'pubspec_overrides.yaml'
@@ -171,10 +260,10 @@ def gitiles_pub_dependencies(input_dir):
                 specification = root_overrides[name]
             if not isinstance(specification, dict):
                 continue
-            repository = _repository(specification.get('git'), host)
+            repository = _repository(specification.get('git'))
             if repository is None:
                 continue
-            repo, git = repository
+            host, repo, git = repository
             ref = str(git.get('ref') or 'HEAD')
             lock = locked.get(name, {})
             desc = lock.get('description', {})
@@ -183,33 +272,48 @@ def gitiles_pub_dependencies(input_dir):
                     and PurePosixPath(desc.get('path') or '.') == PurePosixPath(git.get('path') or '.')
                     and desc.get('resolved-ref')):
                 ref = str(desc['resolved-ref'])
-            key = (repo, ref)
+            key = (host, repo, ref)
             if name in packages:
                 previous = packages[name]
-                if (previous['repository'] != repo or previous['ref'] != ref
+                if (previous['host'] != host or previous['repository'] != repo or previous['ref'] != ref
                         or previous['subpath'] != str(PurePosixPath(git.get('path') or '.'))):
                     raise ValueError(f'Conflicting Gitiles references for package: {name}; use dependency_overrides.')
                 continue
-            # Gerrit requires /a/ for HTTP password authentication on plugin routes.
-            archive_url = f'https://{host}/a/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
+            if host == 'github.com':
+                ref = _github_resolved_commit(repo, ref, credentials)
+                key = (host, repo, ref)
+                archive_url = f'https://github.com/{quote(repo, safe="/")}/archive/{ref}.tar.gz'
+            else:
+                archive_url = f'https://{host}/a/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
             if key not in archives:
                 destination = temporary / str(len(archives))
                 destination.mkdir()
-                logger.info(f'Download Gitiles archive: {archive_url}')
-                _download_archive(archive_url, destination, credentials)
-                archives[key] = destination
-            destination = archives[key]
+                if host == 'github.com':
+                    logger.info(f'Download GitHub archive: repository={repo} ref={ref}')
+                    archive_root = _download_github_archive(repo, ref, destination, credentials)
+                else:
+                    logger.info(f'Download Gitiles archive: {archive_url}')
+                    _download_archive(archive_url, destination, (host, user, token))
+                    archive_root = destination
+                archives[key] = archive_root
+            archive_root = archives[key]
             subpath = PurePosixPath(str(git.get('path') or '.'))
             if subpath.is_absolute() or '..' in subpath.parts:
                 raise ValueError('Gitiles package path must remain inside the archive.')
-            package_dir = (destination / str(subpath)).resolve()
-            if not package_dir.is_relative_to(destination.resolve()):
+            package_dir = (archive_root / str(subpath)).resolve()
+            if not package_dir.is_relative_to(archive_root.resolve()):
                 raise ValueError('Gitiles package path escapes the archive.')
             package_manifest = _read_yaml(package_dir / 'pubspec.yaml')
             if package_manifest.get('name') != name:
                 raise ValueError(f'Gitiles archive does not contain the requested package: {name}')
+            homepage = ''
+            if host == 'github.com':
+                homepage = f'https://github.com/{quote(repo, safe="/")}/tree/{ref}'
+                if str(subpath) != '.':
+                    homepage += f'/{quote(str(subpath), safe="/")}'
             packages[name] = {'path': str(package_dir), 'url': git['url'], 'archive_url': archive_url,
-                              'ref': ref, 'repository': repo, 'subpath': str(subpath)}
+                              'homepage': homepage, 'ref': ref, 'host': host, 'repository': repo,
+                              'subpath': str(subpath)}
             pending.extend((package_manifest.get('dependencies') or {}).items())
 
         if not packages:

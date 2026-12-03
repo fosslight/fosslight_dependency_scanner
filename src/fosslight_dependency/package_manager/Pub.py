@@ -7,19 +7,16 @@ import os
 import logging
 import json
 import re
-import shutil
 import yaml
 import subprocess
 from pathlib import Path
-from urllib.parse import urlsplit
 import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
 from fosslight_dependency._package_manager import PackageManager
 from fosslight_dependency._package_manager import get_url_to_purl, check_license_name
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_util.oss_item import OssItem
-from fosslight_dependency._gitiles_auth import gitiles_credentials
-from fosslight_dependency._gitiles_pub import _read_yaml, gitiles_pub_dependencies, preserve_pub_files
+from fosslight_dependency._gitiles_pub import gitiles_pub_dependencies
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 
@@ -36,6 +33,8 @@ class Pub(PackageManager):
         self.name_version_dict = {}
         self.pkg_details = {}
         self.gitiles_packages = {}
+        self.original_direct_dependencies = set()
+        self.original_dependency_overrides = set()
         self._gitiles_context = None
         self.append_input_package_list_file(const.SUPPORT_PACKAGE.get(self.package_manager_name))
 
@@ -286,7 +285,7 @@ class Pub(PackageManager):
                 if pkg_name in self.gitiles_packages:
                     archive_info = self.gitiles_packages[pkg_name]
                     oss_item.download_location = archive_info['archive_url']
-                    oss_item.comment = f"git package (Gitiles ref: {archive_info['ref']})"
+                    oss_item.homepage = archive_info.get('homepage') or oss_item.homepage
                 elif pkg_source == 'hosted':
                     oss_item.download_location = f"{self.dn_url}{pkg_name}/versions/{version}"
                 elif pkg_source == 'git':
@@ -294,7 +293,6 @@ class Pub(PackageManager):
                         oss_item.download_location = self.pkg_details[pkg_with_version].get('url', '')
                     if not oss_item.download_location:
                         oss_item.download_location = oss_item.homepage
-                    oss_item.comment = 'git package'
                 elif pkg_source == 'path':
                     oss_item.download_location = ''
                     oss_item.homepage = ''
@@ -318,7 +316,8 @@ class Pub(PackageManager):
                 if self.direct_dep:
                     if self.package_name and pkg_name == self.package_name:
                         oss_item.comment = 'root package'
-                    elif pkg_name in direct_deps:
+                    elif (pkg_name in self.original_direct_dependencies
+                          or (pkg_name in self.original_dependency_overrides and pkg_name in direct_deps)):
                         oss_item.comment = 'direct'
                     else:
                         oss_item.comment = 'transitive'
@@ -349,6 +348,18 @@ class Pub(PackageManager):
 
     def parse_direct_dependencies(self):
         try:
+            manifest_path = Path(self.input_dir) / 'pubspec.yaml'
+            manifest = yaml.safe_load(manifest_path.read_text(encoding='utf-8')) or {}
+            overrides_path = Path(self.input_dir) / 'pubspec_overrides.yaml'
+            override_file = {}
+            if overrides_path.exists():
+                override_file = yaml.safe_load(overrides_path.read_text(encoding='utf-8')) or {}
+            self.original_direct_dependencies = (set((manifest.get('dependencies') or {}).keys())
+                                                 | set((manifest.get('dev_dependencies') or {}).keys()))
+            original_overrides = (override_file.get('dependency_overrides')
+                                  if 'dependency_overrides' in override_file
+                                  else manifest.get('dependency_overrides')) or {}
+            self.original_dependency_overrides = set(original_overrides)
             if not (os.path.exists('tmp_deps.json') and os.path.exists('tmp_no_dev_deps.txt')):
                 context = gitiles_pub_dependencies(self.input_dir)
                 self.gitiles_packages = context.__enter__()
@@ -364,113 +375,12 @@ class Pub(PackageManager):
             logger.error(f'Failed to prepare Pub dependencies: {error}')
             return False
 
-    def _pub_get_with_skip(self):
-        root = Path(self.input_dir).resolve()
-        manifest_path = root / 'pubspec.yaml'
-        manifest = _read_yaml(manifest_path)
-        override_file_path = root / 'pubspec_overrides.yaml'
-        override_file = _read_yaml(override_file_path)
-        overrides_in_file = 'dependency_overrides' in override_file
-        overrides = (override_file.get('dependency_overrides') if overrides_in_file
-                     else manifest.get('dependency_overrides')) or {}
-        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='ssh -oBatchMode=yes')
-        flutter = shutil.which('flutter') or 'flutter'
-
-        def pub_get():
-            return subprocess.run([flutter, 'pub', 'get'], stdin=subprocess.DEVNULL, capture_output=True,
-                                  text=True, errors='replace', env=env, timeout=300)
-
-        def finish(result, skipped=None):
-            if result.returncode == 0:
-                return True, skipped
-            # Git diagnostics can contain credentials. Log only a fixed classification.
-            error = result.stderr.casefold()
-            if 'git error.' in error:
-                if any(marker in error for marker in ('authentication failed', 'permission denied', 'could not read username')):
-                    reason = 'Git authentication or permission error'
-                else:
-                    reason = 'Git command failed'
-            elif 'version solving failed' in error:
-                reason = 'dependency version solving failed'
-            else:
-                reason = 'unclassified Flutter Pub error'
-            stage = 'retry' if skipped else 'initial attempt'
-            logger.error(f'flutter pub get failed ({stage}, exit {result.returncode}): {reason}')
-            return False, None
-
-        if ('workspace' in manifest or 'workspace' in override_file
-                or override_file.get('resolution', manifest.get('resolution')) == 'workspace'):
-            return finish(pub_get())
-
-        sections = [manifest.get(key) or {} for key in ('dependencies', 'dev_dependencies')]
-        candidates = []
-        for section in sections:
-            for name, spec in section.items():
-                git = spec.get('git') if isinstance(spec, dict) else None
-                url = git.get('url') if isinstance(git, dict) else git
-                if isinstance(url, str):
-                    candidates.append((section, name, url))
-
-        def is_ssh_url(url):
-            return urlsplit(url).scheme.lower() == 'ssh' or re.match(
-                r'^(?:[^/@:]+@[^/:]+|[^/:]{2,}):(?!//)', url)
-
-        ssh_skipped = list(dict.fromkeys(name for _, name, url in candidates
-                                         if name not in overrides and is_ssh_url(url)))
-        ssh_override_names = []
-        for name, spec in overrides.items():
-            git = spec.get('git') if isinstance(spec, dict) else None
-            url = git.get('url') if isinstance(git, dict) else git
-            if isinstance(url, str) and is_ssh_url(url):
-                ssh_override_names.append(name)
-        ssh_skipped.extend(name for name in ssh_override_names if name not in ssh_skipped)
-        skipped = [f'{name} (SSH Git; credentials not supplied)' for name in ssh_skipped]
-        if not candidates and not ssh_skipped:
-            return finish(pub_get())
-
-        context = preserve_pub_files(root, manifest_path)
-        context.__enter__()
-        self._gitiles_context = context
-        for section in sections:
-            for name in ssh_skipped:
-                section.pop(name, None)
-        for name in ssh_override_names:
-            overrides.pop(name, None)
-        if ssh_skipped:
-            if ssh_override_names:
-                if overrides_in_file:
-                    override_file['dependency_overrides'] = overrides
-                    override_file_path.write_text(yaml.safe_dump(override_file, sort_keys=False), encoding='utf-8')
-                else:
-                    manifest['dependency_overrides'] = overrides
-            manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf-8')
-            logger.info(f"Skipping SSH Git dependencies in -dw skip mode: {', '.join(ssh_skipped)}")
-        candidates = [candidate for candidate in candidates if candidate[1] not in ssh_skipped]
-        result = pub_get()
-        if result.returncode == 0:
-            return True, skipped or None
-
-        failed_urls = re.findall(r'^Git error\. Command: `git clone --mirror (?:-- )?(\S+) [^`\r\n]+`$',
-                                 result.stderr, re.MULTILINE)
-        matches = [(section, name) for section, name, url in candidates if failed_urls == [url]]
-        if len(matches) != 1:
-            return finish(result)
-        section, name = matches[0]
-        if name in overrides or sum(name in group for group in sections) != 1 or not re.fullmatch(r'\w+', name, re.ASCII):
-            return finish(result)
-
-        del section[name]
-        manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf-8')
-        logger.warning(f'Retrying Pub analysis without {name}: Git clone failed')
-        return finish(pub_get(), [*skipped, f'{name} (Git clone failed)'])
-
     def _parse_direct_dependencies(self):
         self.direct_dep = True
-        skipped = None
         tmp_pub_deps_file = 'tmp_deps.json'
         tmp_no_dev_deps_file = 'tmp_no_dev_deps.txt'
         encoding_list = ['utf8', 'utf16']
-        if gitiles_credentials.get() != 'skip' and os.path.exists(tmp_pub_deps_file) and os.path.exists(tmp_no_dev_deps_file):
+        if os.path.exists(tmp_pub_deps_file) and os.path.exists(tmp_no_dev_deps_file):
             for encode in encoding_list:
                 try:
                     logger.info(f'Try to encode with {encode}.')
@@ -501,14 +411,9 @@ class Pub(PackageManager):
         else:
             try:
                 cmd = "flutter pub get"
-                skip_mode = gitiles_credentials.get() == 'skip'
-                if skip_mode:
-                    success, skipped = self._pub_get_with_skip()
-                else:
-                    success = subprocess.call(cmd, shell=True) == 0
+                success = subprocess.call(cmd, shell=True) == 0
                 if not success:
-                    if not skip_mode:
-                        logger.error(f"Failed to run: {cmd}")
+                    logger.error(f"Failed to run: {cmd}")
                     self.restore_cwd()
                     return False
 
@@ -531,7 +436,4 @@ class Pub(PackageManager):
                 self.restore_cwd()
                 return False
         self.supplement_pkg_details_from_lock()
-        if skipped:
-            self.cover_comment = f'Partial Pub analysis: {", ".join(skipped)} excluded.'
-            logger.warning(self.cover_comment)
         return True

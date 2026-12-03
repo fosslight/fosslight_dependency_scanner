@@ -68,7 +68,7 @@ def main():
     parser.add_argument('--runtime-config', nargs=1, type=str, required=False)
     parser.add_argument('-dw', dest='gitiles_auth', type=parse_gitiles_auth,
                         metavar='PUB_GIT_MODE',
-                        help='Pub: USER|DOMAIN|AUTH_KEY (visible in shell history/process lists) or skip')
+                        help='Pub: USER|AUTH_KEY (visible in shell history/process lists)')
 
     args = parser.parse_args()
 
