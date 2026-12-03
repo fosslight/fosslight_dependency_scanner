@@ -216,7 +216,7 @@ class Pnpm(PackageManager):
                     license_name = dep_info.get('license')
                     if not license_name or license_name == 'Unknown':
                         license_name = self.license_by_identity.get(
-                            (dep_info.get('name') or dep_name, dep_reference), license_name)
+                            (dep_info.get('name') or dep_info.get('from') or dep_name, dep_reference), license_name)
                     if license_name:
                         multi_license, license_comment, multi_flag = check_multi_license(license_name, '')
                         if multi_flag:
