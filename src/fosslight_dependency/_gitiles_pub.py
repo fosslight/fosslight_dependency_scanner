@@ -272,6 +272,8 @@ def gitiles_pub_dependencies(input_dir):
                     and PurePosixPath(desc.get('path') or '.') == PurePosixPath(git.get('path') or '.')
                     and desc.get('resolved-ref')):
                 ref = str(desc['resolved-ref'])
+            if host == 'github.com':
+                ref = _github_resolved_commit(repo, ref, credentials)
             key = (host, repo, ref)
             if name in packages:
                 previous = packages[name]
@@ -280,8 +282,6 @@ def gitiles_pub_dependencies(input_dir):
                     raise ValueError(f'Conflicting Gitiles references for package: {name}; use dependency_overrides.')
                 continue
             if host == 'github.com':
-                ref = _github_resolved_commit(repo, ref, credentials)
-                key = (host, repo, ref)
                 archive_url = f'https://github.com/{quote(repo, safe="/")}/archive/{ref}.tar.gz'
             else:
                 archive_url = f'https://{host}/a/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
