@@ -11,6 +11,7 @@ import shutil
 import yaml
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
 from fosslight_dependency._package_manager import PackageManager
@@ -369,7 +370,7 @@ class Pub(PackageManager):
         manifest = _read_yaml(manifest_path)
         override_file = _read_yaml(root / 'pubspec_overrides.yaml')
         overrides = override_file.get('dependency_overrides', manifest.get('dependency_overrides')) or {}
-        env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='ssh -oBatchMode=yes')
         flutter = shutil.which('flutter') or 'flutter'
 
         def pub_get():
@@ -406,15 +407,26 @@ class Pub(PackageManager):
                 url = git.get('url') if isinstance(git, dict) else git
                 if isinstance(url, str):
                     candidates.append((section, name, url))
-        if not candidates:
+        ssh_skipped = [name for section, name, url in candidates
+                       if name not in overrides and sum(name in group for group in sections) == 1
+                       and (urlsplit(url).scheme.lower() == 'ssh' or re.match(r'^[^/@:]+@[^/:]+:', url))]
+        skipped = [f'{name} (SSH Git; credentials not supplied)' for name in ssh_skipped]
+        if not candidates and not ssh_skipped:
             return finish(pub_get())
 
         context = preserve_pub_files(root, manifest_path)
         context.__enter__()
         self._gitiles_context = context
+        for section in sections:
+            for name in ssh_skipped:
+                section.pop(name, None)
+        if ssh_skipped:
+            manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf-8')
+            logger.info(f"Skipping SSH Git dependencies in -dw skip mode: {', '.join(ssh_skipped)}")
+        candidates = [candidate for candidate in candidates if candidate[1] not in ssh_skipped]
         result = pub_get()
         if result.returncode == 0:
-            return True, None
+            return True, skipped or None
 
         failed_urls = re.findall(r'^Git error\. Command: `git clone --mirror (?:-- )?(\S+) [^`\r\n]+`$',
                                  result.stderr, re.MULTILINE)
@@ -428,7 +440,7 @@ class Pub(PackageManager):
         del section[name]
         manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf-8')
         logger.warning(f'Retrying Pub analysis without {name}: Git clone failed')
-        return finish(pub_get(), name)
+        return finish(pub_get(), [*skipped, f'{name} (Git clone failed)'])
 
     def _parse_direct_dependencies(self):
         self.direct_dep = True
@@ -436,7 +448,7 @@ class Pub(PackageManager):
         tmp_pub_deps_file = 'tmp_deps.json'
         tmp_no_dev_deps_file = 'tmp_no_dev_deps.txt'
         encoding_list = ['utf8', 'utf16']
-        if os.path.exists(tmp_pub_deps_file) and os.path.exists(tmp_no_dev_deps_file):
+        if gitiles_credentials.get() != 'skip' and os.path.exists(tmp_pub_deps_file) and os.path.exists(tmp_no_dev_deps_file):
             for encode in encoding_list:
                 try:
                     logger.info(f'Try to encode with {encode}.')
@@ -498,6 +510,6 @@ class Pub(PackageManager):
                 return False
         self.supplement_pkg_details_from_lock()
         if skipped:
-            self.cover_comment = f'Partial Pub analysis: {skipped} excluded (Git clone failed).'
+            self.cover_comment = f'Partial Pub analysis: {", ".join(skipped)} excluded.'
             logger.warning(self.cover_comment)
         return True
