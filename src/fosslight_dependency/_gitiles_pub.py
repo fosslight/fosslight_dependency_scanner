@@ -152,7 +152,8 @@ def gitiles_pub_dependencies(input_dir):
     manifest = _read_yaml(root / 'pubspec.yaml')
     override_file = root / 'pubspec_overrides.yaml'
     overrides_doc = _read_yaml(override_file)
-    root_overrides = overrides_doc.get('dependency_overrides', manifest.get('dependency_overrides')) or {}
+    root_overrides = (overrides_doc.get('dependency_overrides')
+                      if 'dependency_overrides' in overrides_doc else manifest.get('dependency_overrides')) or {}
     dependencies = dict(manifest.get('dependencies') or {})
     dependencies.update(manifest.get('dev_dependencies') or {})
     dependencies.update(root_overrides)
@@ -165,8 +166,8 @@ def gitiles_pub_dependencies(input_dir):
         pending = list(dependencies.items())
         while pending:
             name, specification = pending.pop(0)
-            if name in dependencies:
-                specification = dependencies[name]
+            if name in root_overrides:
+                specification = root_overrides[name]
             if not isinstance(specification, dict):
                 continue
             repository = _repository(specification.get('git'), host)

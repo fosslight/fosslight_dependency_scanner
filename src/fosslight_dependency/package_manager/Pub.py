@@ -368,8 +368,11 @@ class Pub(PackageManager):
         root = Path(self.input_dir).resolve()
         manifest_path = root / 'pubspec.yaml'
         manifest = _read_yaml(manifest_path)
-        override_file = _read_yaml(root / 'pubspec_overrides.yaml')
-        overrides = override_file.get('dependency_overrides', manifest.get('dependency_overrides')) or {}
+        override_file_path = root / 'pubspec_overrides.yaml'
+        override_file = _read_yaml(override_file_path)
+        overrides_in_file = 'dependency_overrides' in override_file
+        overrides = (override_file.get('dependency_overrides') if overrides_in_file
+                     else manifest.get('dependency_overrides')) or {}
         env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='ssh -oBatchMode=yes')
         flutter = shutil.which('flutter') or 'flutter'
 
@@ -407,9 +410,19 @@ class Pub(PackageManager):
                 url = git.get('url') if isinstance(git, dict) else git
                 if isinstance(url, str):
                     candidates.append((section, name, url))
-        ssh_skipped = [name for section, name, url in candidates
-                       if name not in overrides and sum(name in group for group in sections) == 1
-                       and (urlsplit(url).scheme.lower() == 'ssh' or re.match(r'^[^/@:]+@[^/:]+:', url))]
+
+        def is_ssh_url(url):
+            return urlsplit(url).scheme.lower() == 'ssh' or re.match(r'^[^/@:]+@[^/:]+:', url)
+
+        ssh_skipped = list(dict.fromkeys(name for _, name, url in candidates
+                                         if name not in overrides and is_ssh_url(url)))
+        ssh_override_names = []
+        for name, spec in overrides.items():
+            git = spec.get('git') if isinstance(spec, dict) else None
+            url = git.get('url') if isinstance(git, dict) else git
+            if isinstance(url, str) and is_ssh_url(url):
+                ssh_override_names.append(name)
+        ssh_skipped.extend(name for name in ssh_override_names if name not in ssh_skipped)
         skipped = [f'{name} (SSH Git; credentials not supplied)' for name in ssh_skipped]
         if not candidates and not ssh_skipped:
             return finish(pub_get())
@@ -420,7 +433,15 @@ class Pub(PackageManager):
         for section in sections:
             for name in ssh_skipped:
                 section.pop(name, None)
+        for name in ssh_override_names:
+            overrides.pop(name, None)
         if ssh_skipped:
+            if ssh_override_names:
+                if overrides_in_file:
+                    override_file['dependency_overrides'] = overrides
+                    override_file_path.write_text(yaml.safe_dump(override_file, sort_keys=False), encoding='utf-8')
+                else:
+                    manifest['dependency_overrides'] = overrides
             manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf-8')
             logger.info(f"Skipping SSH Git dependencies in -dw skip mode: {', '.join(ssh_skipped)}")
         candidates = [candidate for candidate in candidates if candidate[1] not in ssh_skipped]
