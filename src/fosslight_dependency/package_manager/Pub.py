@@ -412,7 +412,8 @@ class Pub(PackageManager):
                     candidates.append((section, name, url))
 
         def is_ssh_url(url):
-            return urlsplit(url).scheme.lower() == 'ssh' or re.match(r'^[^/@:]+@[^/:]+:', url)
+            return urlsplit(url).scheme.lower() == 'ssh' or re.match(
+                r'^(?:[^/@:]+@[^/:]+|[^/:]{2,}):(?!//)', url)
 
         ssh_skipped = list(dict.fromkeys(name for _, name, url in candidates
                                          if name not in overrides and is_ssh_url(url)))
