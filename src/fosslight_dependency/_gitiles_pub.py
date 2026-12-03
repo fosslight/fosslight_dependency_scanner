@@ -45,12 +45,13 @@ def _repository(git, host):
     if parsed.scheme not in ('ssh', 'https') or parsed.query or parsed.fragment:
         raise ValueError('Gitiles dependencies require an SSH or HTTPS repository URL.')
     repo = parsed.path.strip('/')
-    if repo.startswith('a/'):
-        repo = repo[2:]
-    if repo.startswith('plugins/gitiles/'):
-        repo = repo[len('plugins/gitiles/'):]
-    if repo.startswith('a/'):
-        repo = repo[2:]
+    if parsed.scheme == 'https':
+        if repo.startswith('a/plugins/gitiles/'):
+            repo = repo[len('a/plugins/gitiles/'):]
+        elif repo.startswith('plugins/gitiles/'):
+            repo = repo[len('plugins/gitiles/'):]
+        elif repo.startswith('a/'):
+            repo = repo[2:]
     if repo.endswith('.git'):
         repo = repo[:-4]
     if not repo or any(part in ('', '.', '..') for part in repo.split('/')):
