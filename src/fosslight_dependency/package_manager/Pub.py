@@ -16,6 +16,7 @@ from fosslight_dependency._package_manager import PackageManager
 from fosslight_dependency._package_manager import get_url_to_purl, check_license_name
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_util.oss_item import OssItem
+from fosslight_dependency._gitiles_pub import gitiles_pub_dependencies
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 
@@ -31,17 +32,27 @@ class Pub(PackageManager):
         self.pkg_source_list = {}
         self.name_version_dict = {}
         self.pkg_details = {}
+        self.gitiles_packages = {}
+        self.original_direct_dependencies = set()
+        self.original_dependency_overrides = set()
+        self._gitiles_context = None
         self.append_input_package_list_file(const.SUPPORT_PACKAGE.get(self.package_manager_name))
 
     def __del__(self):
         self.restore_cwd()
 
     def restore_cwd(self):
-        if self.cur_path and os.path.isdir(self.cur_path):
-            try:
-                os.chdir(self.cur_path)
-            except OSError as e:
-                logger.warning(f"Failed to restore working directory to {self.cur_path}: {e}")
+        context = getattr(self, '_gitiles_context', None)
+        try:
+            if context is not None:
+                self._gitiles_context = None
+                context.__exit__(None, None, None)
+        finally:
+            if self.cur_path and os.path.isdir(self.cur_path):
+                try:
+                    os.chdir(self.cur_path)
+                except OSError as e:
+                    logger.warning(f"Failed to restore working directory to {self.cur_path}: {e}")
 
     def run_plugin(self):
         if not os.path.exists(const.SUPPORT_PACKAGE.get(self.package_manager_name)):
@@ -129,11 +140,15 @@ class Pub(PackageManager):
     def get_package_info_from_cache(self, package_name, version, pkg_source='hosted', pkg_with_version=None):
         try:
             package_dir = None
+            if package_name in self.gitiles_packages:
+                package_dir = self.gitiles_packages[package_name]['path']
             pub_cache_dir = os.environ.get('PUB_CACHE')
             if not pub_cache_dir:
                 pub_cache_dir = os.path.join(Path.home(), '.pub-cache')
 
-            if pkg_source == 'hosted':
+            if package_dir:
+                pass
+            elif pkg_source == 'hosted':
                 package_dir = os.path.join(
                     pub_cache_dir,
                     'hosted',
@@ -267,14 +282,17 @@ class Pub(PackageManager):
                 else:
                     oss_item.homepage = ''
                 local_path_comment = ''
-                if pkg_source == 'hosted':
+                if pkg_name in self.gitiles_packages:
+                    archive_info = self.gitiles_packages[pkg_name]
+                    oss_item.download_location = archive_info['archive_url']
+                    oss_item.homepage = archive_info.get('homepage') or oss_item.homepage
+                elif pkg_source == 'hosted':
                     oss_item.download_location = f"{self.dn_url}{pkg_name}/versions/{version}"
                 elif pkg_source == 'git':
                     if pkg_with_version in self.pkg_details:
                         oss_item.download_location = self.pkg_details[pkg_with_version].get('url', '')
                     if not oss_item.download_location:
                         oss_item.download_location = oss_item.homepage
-                    oss_item.comment = 'git package'
                 elif pkg_source == 'path':
                     oss_item.download_location = ''
                     oss_item.homepage = ''
@@ -298,7 +316,8 @@ class Pub(PackageManager):
                 if self.direct_dep:
                     if self.package_name and pkg_name == self.package_name:
                         oss_item.comment = 'root package'
-                    elif pkg_name in direct_deps:
+                    elif (pkg_name in self.original_direct_dependencies
+                          or (pkg_name in self.original_dependency_overrides and pkg_name in direct_deps)):
                         oss_item.comment = 'direct'
                     else:
                         oss_item.comment = 'transitive'
@@ -328,6 +347,35 @@ class Pub(PackageManager):
         self.total_dep_list = list(set(self.total_dep_list))
 
     def parse_direct_dependencies(self):
+        try:
+            manifest_path = Path(self.input_dir) / 'pubspec.yaml'
+            manifest = yaml.safe_load(manifest_path.read_text(encoding='utf-8')) or {}
+            overrides_path = Path(self.input_dir) / 'pubspec_overrides.yaml'
+            override_file = {}
+            if overrides_path.exists():
+                override_file = yaml.safe_load(overrides_path.read_text(encoding='utf-8')) or {}
+            self.original_direct_dependencies = (set((manifest.get('dependencies') or {}).keys())
+                                                 | set((manifest.get('dev_dependencies') or {}).keys()))
+            original_overrides = (override_file.get('dependency_overrides')
+                                  if 'dependency_overrides' in override_file
+                                  else manifest.get('dependency_overrides')) or {}
+            self.original_dependency_overrides = set(original_overrides)
+            if not (os.path.exists('tmp_deps.json') and os.path.exists('tmp_no_dev_deps.txt')):
+                context = gitiles_pub_dependencies(self.input_dir)
+                self.gitiles_packages = context.__enter__()
+                self._gitiles_context = context
+            success = self._parse_direct_dependencies()
+            if not success:
+                self.restore_cwd()
+            return success
+        except BaseException as error:
+            self.restore_cwd()
+            if not isinstance(error, Exception):
+                raise
+            logger.error(f'Failed to prepare Pub dependencies: {error}')
+            return False
+
+    def _parse_direct_dependencies(self):
         self.direct_dep = True
         tmp_pub_deps_file = 'tmp_deps.json'
         tmp_no_dev_deps_file = 'tmp_no_dev_deps.txt'
@@ -363,8 +411,8 @@ class Pub(PackageManager):
         else:
             try:
                 cmd = "flutter pub get"
-                ret = subprocess.call(cmd, shell=True)
-                if ret != 0:
+                success = subprocess.call(cmd, shell=True) == 0
+                if not success:
                     logger.error(f"Failed to run: {cmd}")
                     self.restore_cwd()
                     return False
