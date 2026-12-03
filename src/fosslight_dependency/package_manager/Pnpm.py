@@ -55,6 +55,7 @@ class Pnpm(PackageManager):
         self.project_name_list = []
         self.pkg_list = {}
         self.dep_item_by_identity = {}
+        self.license_by_identity = {}
         self.flag_tmp_node_modules = False
 
     def _resolve_dependency(self, dep_name, dep_info, base_dir):
@@ -105,6 +106,37 @@ class Pnpm(PackageManager):
                     logger.warning(f'Failed to parse JSON at position {idx}: {e}')
                     break
             return results
+
+    def _get_pnpm_license_map(self):
+        try:
+            output = subprocess.check_output(
+                'pnpm licenses list --json -r -P', text=True, shell=True)
+            licenses_by_name = json.loads(output)
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
+            logger.warning(f'Failed to retrieve pnpm licenses: {e}')
+            return {}
+
+        license_by_identity = {}
+        ambiguous_identities = set()
+        if isinstance(licenses_by_name, dict):
+            for group_license, packages in licenses_by_name.items():
+                if not isinstance(packages, list):
+                    continue
+                for package in packages:
+                    if not isinstance(package, dict) or not package.get('name'):
+                        continue
+                    license_name = package.get('license') or group_license
+                    for version in package.get('versions') or []:
+                        if version and license_name:
+                            identity = (package['name'], version)
+                            existing_license = license_by_identity.get(identity)
+                            if existing_license and existing_license != license_name:
+                                ambiguous_identities.add(identity)
+                            else:
+                                license_by_identity[identity] = license_name
+        for identity in ambiguous_identities:
+            license_by_identity.pop(identity, None)
+        return license_by_identity
 
     def run_plugin(self):
         ret = True
@@ -182,6 +214,9 @@ class Pnpm(PackageManager):
                     oss_item.version = dep_reference or ''
 
                     license_name = dep_info.get('license')
+                    if not license_name or license_name == 'Unknown':
+                        license_name = self.license_by_identity.get(
+                            (dep_info.get('name') or dep_name, dep_reference), license_name)
                     if license_name:
                         multi_license, license_comment, multi_flag = check_multi_license(license_name, '')
                         if multi_flag:
@@ -236,6 +271,7 @@ class Pnpm(PackageManager):
         return dep_item_list, purl_dict
 
     def parse_oss_information_for_pnpm(self):
+        self.license_by_identity = self._get_pnpm_license_map()
         project_cmd = 'pnpm ls --json -r --depth Infinity -P --long'
         ret_txt = subprocess.check_output(project_cmd, text=True, shell=True)
         if ret_txt is not None:
