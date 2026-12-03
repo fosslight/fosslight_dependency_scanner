@@ -12,11 +12,13 @@ gitiles_credentials = ContextVar('gitiles_credentials', default=None)
 
 
 def parse_gitiles_auth(value):
+    if value == 'skip':
+        return value
     parts = value.split('|', 2)
     if (len(parts) != 3 or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', parts[0])
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', parts[1]) or not parts[2]
             or any(char in parts[2] for char in '\r\n\0')):
-        raise argparse.ArgumentTypeError('Expected USER|DOMAIN|AUTH_KEY (DNS domain, nonempty user/key).')
+        raise argparse.ArgumentTypeError('Expected skip or USER|DOMAIN|AUTH_KEY (DNS domain, nonempty user/key).')
     user, host, password = parts
     return host, user, password
 

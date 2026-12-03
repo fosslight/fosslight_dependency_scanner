@@ -7,6 +7,7 @@ import os
 import logging
 import json
 import re
+import shutil
 import yaml
 import subprocess
 from pathlib import Path
@@ -16,7 +17,8 @@ from fosslight_dependency._package_manager import PackageManager
 from fosslight_dependency._package_manager import get_url_to_purl, check_license_name
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_util.oss_item import OssItem
-from fosslight_dependency._gitiles_pub import gitiles_pub_dependencies
+from fosslight_dependency._gitiles_auth import gitiles_credentials
+from fosslight_dependency._gitiles_pub import _read_yaml, gitiles_pub_dependencies, preserve_pub_files
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 
@@ -358,11 +360,79 @@ class Pub(PackageManager):
             self.restore_cwd()
             if not isinstance(error, Exception):
                 raise
-            logger.error(f'Failed to prepare Gitiles Pub dependencies: {error}')
+            logger.error(f'Failed to prepare Pub dependencies: {error}')
             return False
+
+    def _pub_get_with_skip(self):
+        root = Path(self.input_dir).resolve()
+        manifest_path = root / 'pubspec.yaml'
+        manifest = _read_yaml(manifest_path)
+        override_file = _read_yaml(root / 'pubspec_overrides.yaml')
+        overrides = override_file.get('dependency_overrides', manifest.get('dependency_overrides')) or {}
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        flutter = shutil.which('flutter') or 'flutter'
+
+        def pub_get():
+            return subprocess.run([flutter, 'pub', 'get'], stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, errors='replace', env=env, timeout=300)
+
+        def finish(result, skipped=None):
+            if result.returncode == 0:
+                return True, skipped
+            # Git diagnostics can contain credentials. Log only a fixed classification.
+            error = result.stderr.casefold()
+            if 'git error.' in error:
+                if any(marker in error for marker in ('authentication failed', 'permission denied', 'could not read username')):
+                    reason = 'Git authentication or permission error'
+                else:
+                    reason = 'Git command failed'
+            elif 'version solving failed' in error:
+                reason = 'dependency version solving failed'
+            else:
+                reason = 'unclassified Flutter Pub error'
+            stage = 'retry' if skipped else 'initial attempt'
+            logger.error(f'flutter pub get failed ({stage}, exit {result.returncode}): {reason}')
+            return False, None
+
+        if ('workspace' in manifest or 'workspace' in override_file
+                or override_file.get('resolution', manifest.get('resolution')) == 'workspace'):
+            return finish(pub_get())
+
+        sections = [manifest.get(key) or {} for key in ('dependencies', 'dev_dependencies')]
+        candidates = []
+        for section in sections:
+            for name, spec in section.items():
+                git = spec.get('git') if isinstance(spec, dict) else None
+                url = git.get('url') if isinstance(git, dict) else git
+                if isinstance(url, str):
+                    candidates.append((section, name, url))
+        if not candidates:
+            return finish(pub_get())
+
+        context = preserve_pub_files(root, manifest_path)
+        context.__enter__()
+        self._gitiles_context = context
+        result = pub_get()
+        if result.returncode == 0:
+            return True, None
+
+        failed_urls = re.findall(r'^Git error\. Command: `git clone --mirror (?:-- )?(\S+) [^`\r\n]+`$',
+                                 result.stderr, re.MULTILINE)
+        matches = [(section, name) for section, name, url in candidates if failed_urls == [url]]
+        if len(matches) != 1:
+            return finish(result)
+        section, name = matches[0]
+        if name in overrides or sum(name in group for group in sections) != 1 or not re.fullmatch(r'\w+', name, re.ASCII):
+            return finish(result)
+
+        del section[name]
+        manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf-8')
+        logger.warning(f'Retrying Pub analysis without {name}: Git clone failed')
+        return finish(pub_get(), name)
 
     def _parse_direct_dependencies(self):
         self.direct_dep = True
+        skipped = None
         tmp_pub_deps_file = 'tmp_deps.json'
         tmp_no_dev_deps_file = 'tmp_no_dev_deps.txt'
         encoding_list = ['utf8', 'utf16']
@@ -397,9 +467,14 @@ class Pub(PackageManager):
         else:
             try:
                 cmd = "flutter pub get"
-                ret = subprocess.call(cmd, shell=True)
-                if ret != 0:
-                    logger.error(f"Failed to run: {cmd}")
+                skip_mode = gitiles_credentials.get() == 'skip'
+                if skip_mode:
+                    success, skipped = self._pub_get_with_skip()
+                else:
+                    success = subprocess.call(cmd, shell=True) == 0
+                if not success:
+                    if not skip_mode:
+                        logger.error(f"Failed to run: {cmd}")
                     self.restore_cwd()
                     return False
 
@@ -422,4 +497,7 @@ class Pub(PackageManager):
                 self.restore_cwd()
                 return False
         self.supplement_pkg_details_from_lock()
+        if skipped:
+            self.cover_comment = f'Partial Pub analysis: {skipped} excluded (Git clone failed).'
+            logger.warning(self.cover_comment)
         return True

@@ -144,7 +144,7 @@ def _download_archive(url, destination, credentials):
 @contextmanager
 def gitiles_pub_dependencies(input_dir):
     credentials = gitiles_credentials.get()
-    if not credentials:
+    if credentials is None or credentials == 'skip':
         yield {}
         return
     host = credentials[0]
@@ -223,9 +223,9 @@ def gitiles_pub_dependencies(input_dir):
 
 
 @contextmanager
-def preserve_pub_files(root):
-    files = [root / name for name in ('pubspec_overrides.yaml', 'pubspec.lock',
-                                      '.flutter-plugins', '.flutter-plugins-dependencies')]
+def preserve_pub_files(root, *extra_files):
+    files = [*extra_files, *(root / name for name in ('pubspec_overrides.yaml', 'pubspec.lock',
+                                                      '.flutter-plugins', '.flutter-plugins-dependencies'))]
     if any(path.is_symlink() for path in files):
         raise ValueError('Refusing to replace a symlinked Pub configuration file.')
     backup_dir = Path(tempfile.mkdtemp(prefix='.fosslight_pub_backup_', dir=root))

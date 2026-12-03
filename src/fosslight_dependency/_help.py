@@ -53,6 +53,7 @@ _HELP_MESSAGE_DEPENDENCY = f"""
     -dw '<USER|DOMAIN|AUTH_KEY>'
                                  Pub: download matching-host Gitiles archives over HTTPS.
                                  Quote the value; credentials can appear in history/process lists.
+                  -dw skip                     Pub: retry without one identifiable direct Git clone failure.
 
     🔧 Package Manager Specific Options
     ────────────────────────────────────────────────────────────────────
