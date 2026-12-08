@@ -130,7 +130,8 @@ class Pnpm(PackageManager):
                     if not isinstance(package, dict) or not package.get('name'):
                         continue
                     license_name = package.get('license') or group_license
-                    for version in package.get('versions') or []:
+                    versions = package.get('versions') or [package.get('version')]
+                    for version in versions:
                         if version and license_name:
                             identity = (package['name'], version)
                             existing_license = license_by_identity.get(identity)
@@ -190,10 +191,7 @@ class Pnpm(PackageManager):
             dependency_alias = dep_name
             is_local_dependency = _is_local_reference(dep_info)
             dep_name, dep_reference = self._resolve_dependency(dep_name, dep_info, base_dir)
-            if is_local_dependency or (
-                dependency_alias not in self.project_name_list
-                and dep_name not in self.project_name_list
-            ):
+            if is_local_dependency or dependency_alias not in self.project_name_list:
 
                 identity = (dep_name, dep_reference)
                 dep_item = self.dep_item_by_identity.get(identity)
