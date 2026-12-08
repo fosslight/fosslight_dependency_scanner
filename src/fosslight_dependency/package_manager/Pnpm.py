@@ -70,6 +70,10 @@ class Pnpm(PackageManager):
             # A filesystem reference is not a package version. If unavailable,
             # leave it empty rather than inventing an npm registry identity.
             version = local_version
+        else:
+            package_name = dep_info.get('name') or dep_info.get('from') or dep_name
+            # pnpm may include a version in from; preserve a scoped name's leading @.
+            dep_name = package_name.rsplit('@', 1)[0] if '@' in package_name[1:] else package_name
         return dep_name, version
 
     def __del__(self):
@@ -215,8 +219,7 @@ class Pnpm(PackageManager):
 
                     license_name = dep_info.get('license')
                     if not license_name or license_name == 'Unknown':
-                        license_name = self.license_by_identity.get(
-                            (dep_info.get('name') or dep_info.get('from') or dep_name, dep_reference), license_name)
+                        license_name = self.license_by_identity.get((dep_name, dep_reference), license_name)
                     if license_name:
                         multi_license, license_comment, multi_flag = check_multi_license(license_name, '')
                         if multi_flag:
