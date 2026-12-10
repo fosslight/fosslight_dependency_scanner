@@ -1899,7 +1899,8 @@ def display_pypi_license(metadata):
     license_classifiers = ', '.join(license_classifier_names)
 
     license_text = _metadata_text(metadata.get('license', ''))
-    short_license = license_text.split('\n')[0] if license_text else ''
+    license_lines = license_text.splitlines() if license_text else []
+    short_license = license_lines[0] if license_lines else ''
     if len(short_license) > 100:
         short_license = short_license[:100]
 
