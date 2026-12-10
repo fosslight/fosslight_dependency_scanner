@@ -1731,7 +1731,10 @@ class Pypi(PackageManager):
                 oss_item.name = f"{self.package_manager_name}:{oss_init_name}"
                 oss_item.version = metadata.get('version', '')
 
-                oss_item.license = self._resolve_installed_package_license(metadata)
+                # OssItem splits a string license on commas and drops order.
+                # Keep the combined PyPI license text as a single value.
+                license_name = self._resolve_installed_package_license(metadata)
+                oss_item.license = [license_name] if license_name else ''
 
                 oss_item.download_location = f"{self.dn_url}{oss_init_name}/{oss_item.version}"
                 oss_item.homepage = self._resolve_installed_package_homepage(metadata, oss_init_name)
