@@ -48,14 +48,14 @@ def test_legacy_license_uses_first_line_only():
     assert display_pypi_license(metadata) == 'MIT'
 
 
-def test_carriage_return_is_removed_from_first_line():
-    assert display_pypi_license({'license': 'MIT\r\nCopyright'}) == 'MIT'
-    assert display_pypi_license({'license': 'MIT\rCopyright'}) == 'MIT'
+def test_newline_split_follows_warehouse():
+    assert display_pypi_license({'license': 'MIT\r\nCopyright'}) == 'MIT\r'
+    assert display_pypi_license({'license': 'MIT\rCopyright'}) == 'MIT\rCopyright'
 
 
 def test_combined_license_stays_one_report_value():
     text = display_pypi_license({
-        'license': 'Apache License, Version 2.0\r\nrest',
+        'license': 'Apache License, Version 2.0\nrest',
         'classifier': [
             'License :: OSI Approved :: MIT License',
             'License :: OSI Approved :: Apache Software License',
@@ -72,13 +72,13 @@ def test_combined_license_stays_one_report_value():
 
 
 def test_legacy_license_without_newline_is_truncated_at_100():
-    metadata = {'license': 'L' * 120}
-    assert display_pypi_license(metadata) == 'L' * 100
+    assert display_pypi_license({'license': 'A' * 101}) == ('A' * 100) + '...'
+    assert display_pypi_license({'license': 'A' * 100}) == 'A' * 100
 
 
-def test_long_first_line_is_truncated_at_100():
-    metadata = {'license': ('L' * 120) + '\nrest'}
-    assert display_pypi_license(metadata) == 'L' * 100
+def test_long_first_line_after_newline_is_kept():
+    assert display_pypi_license({'license': ('A' * 101) + '\nMIT'}) == 'A' * 101
+    assert display_pypi_license({'license': ('A' * 101) + '\n'}) == 'A' * 101
 
 
 def test_missing_license_metadata_is_empty():

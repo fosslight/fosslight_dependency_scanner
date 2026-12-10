@@ -1876,11 +1876,13 @@ class Pypi(PackageManager):
 
 
 def display_pypi_license(metadata):
-    """License text from https://docs.pypi.org/project_metadata/#license.
+    """License text shown on the PyPI project page.
 
     An SPDX license-expression is shown as-is. Otherwise legacy License trove
-    classifiers are combined with the free-text license field, cut to its first
-    line and then to 100 characters when that line is still longer.
+    classifiers are combined with the free-text license field. That field keeps
+    the first line split on ``\n``. When that split does not shorten the
+    original text and the line is longer than 100 characters, it is cut to 100
+    characters and ``...`` is appended.
     """
     if not isinstance(metadata, dict):
         return ''
@@ -1899,10 +1901,9 @@ def display_pypi_license(metadata):
     license_classifiers = ', '.join(license_classifier_names)
 
     license_text = _metadata_text(metadata.get('license', ''))
-    license_lines = license_text.splitlines() if license_text else []
-    short_license = license_lines[0] if license_lines else ''
-    if len(short_license) > 100:
-        short_license = short_license[:100]
+    short_license = license_text.split('\n')[0] if license_text else ''
+    if len(short_license) > 100 and short_license == license_text:
+        short_license = short_license[:100] + '...'
 
     if license_classifiers and short_license:
         return f'{license_classifiers} ({short_license})'
