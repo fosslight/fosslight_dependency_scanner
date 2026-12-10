@@ -31,7 +31,7 @@ from packaging.markers import Marker
 import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
 from fosslight_dependency._package_manager import PackageManager
-from fosslight_dependency._package_manager import get_url_to_purl, check_license_name
+from fosslight_dependency._package_manager import get_url_to_purl
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_util.oss_item import OssItem
 
@@ -207,11 +207,7 @@ class Pypi(PackageManager):
         # build artifacts in the source tree.
         #
         # mkdtemp() gives an exclusive directory per instance. A shared path would be
-        # unsafe here: get_virtualenv_site_packages() looks at this directory before the
-        # caller-supplied activation environment, so a directory left over from an
-        # earlier run (process ids are reused) could supply license information for
-        # unrelated packages, and __del__() would remove a directory another instance is
-        # still using.
+        # unsafe: __del__() would remove a directory another instance is still using.
         self.venv_tmp_dir = tempfile.mkdtemp(prefix='fosslight_venv_')
 
     def __del__(self):
@@ -246,134 +242,11 @@ class Pypi(PackageManager):
                 return candidate
         return "python"
 
-    def _venv_site_packages_candidates(self, venv_path):
-        """Discover site-packages under venv_path via venv python, then filesystem scan."""
-        candidates = []
-        seen = set()
-
-        def add(path):
-            if path and path not in seen and os.path.isdir(path):
-                seen.add(path)
-                candidates.append(path)
-
-        venv_python = self._resolve_venv_python(venv_path)
-        if os.path.isabs(venv_python) and os.path.isfile(venv_python):
-            try:
-                result = subprocess.run(
-                    [venv_python, '-c',
-                     "import sysconfig; print(sysconfig.get_path('purelib'))"],
-                    capture_output=True, text=True, timeout=30, check=False,
-                )
-                if result.returncode == 0:
-                    add(result.stdout.strip())
-            except (OSError, subprocess.SubprocessError) as e:
-                logger.debug(f"Failed to query venv purelib: {e}")
-
-        # Windows layout and POSIX lib/python*/site-packages (any minor version)
-        add(os.path.join(venv_path, 'Lib', 'site-packages'))
-        lib_dir = os.path.join(venv_path, 'lib')
-        if os.path.isdir(lib_dir):
-            try:
-                for name in sorted(os.listdir(lib_dir)):
-                    if name.startswith('python'):
-                        add(os.path.join(lib_dir, name, 'site-packages'))
-            except OSError as e:
-                logger.debug(f"Failed to scan venv lib dir: {e}")
-
-        return candidates
-
     def set_pip_activate_cmd(self, pip_activate_cmd):
         self.pip_activate_cmd = pip_activate_cmd
 
     def set_pip_deactivate_cmd(self, pip_deactivate_cmd):
         self.pip_deactivate_cmd = pip_deactivate_cmd
-
-    def get_virtualenv_site_packages(self):
-        site_packages = ''
-        try:
-            venv_path = self.venv_tmp_dir
-            if os.path.exists(venv_path):
-                for candidate in self._venv_site_packages_candidates(venv_path):
-                    return candidate
-
-            if self.pip_activate_cmd:
-                activate_cmd = self.pip_activate_cmd
-                if activate_cmd.startswith('. '):
-                    activate_cmd = activate_cmd[2:]
-                elif activate_cmd.startswith('source '):
-                    activate_cmd = activate_cmd[7:]
-
-                if 'bin/activate' in activate_cmd or 'Scripts/activate' in activate_cmd:
-                    venv_path = activate_cmd.replace('/bin/activate', '')
-                    venv_path = venv_path.replace('\\Scripts\\activate.bat', '')
-                    venv_path = venv_path.replace('\\Scripts\\activate', '')
-
-                    if not os.path.isabs(venv_path):
-                        venv_path = os.path.join(self.input_dir, venv_path)
-
-                    if os.path.exists(venv_path):
-                        for candidate in self._venv_site_packages_candidates(venv_path):
-                            return candidate
-
-                if 'conda' in activate_cmd:
-                    site_packages = ''
-        except Exception as e:
-            logger.debug(f"Failed to get virtualenv site-packages: {e}")
-            site_packages = ''
-        return site_packages
-
-    def get_license_from_file(self, package_name, version, license_files_metadata=None):
-        license_names = []
-        try:
-            if not license_files_metadata:
-                return []
-            normalized_name = re.sub(r"[-_.]+", "_", package_name)
-            dist_info_name = f"{normalized_name}-{version}.dist-info"
-
-            site_packages = self.get_virtualenv_site_packages()
-            if not site_packages:
-                logger.debug("Could not find site-packages directory")
-                return []
-
-            dist_info_path = os.path.join(site_packages, dist_info_name)
-            if not os.path.exists(dist_info_path):
-                return []
-
-            metadata_path = os.path.join(dist_info_path, 'METADATA')
-            if os.path.isfile(metadata_path):
-                with open(metadata_path, 'r', encoding='utf-8', errors='ignore') as metadata_file:
-                    metadata_text = metadata_file.read()
-                metadata_license = self._extract_license_from_metadata(metadata_text)
-                if metadata_license and metadata_license not in license_names:
-                    license_names.append(metadata_license)
-
-            for license_file in license_files_metadata:
-                license_file_path = os.path.join(dist_info_path, license_file)
-                if os.path.isfile(license_file_path):
-                    license_name = check_license_name(license_file_path, is_filepath=True)
-                    if license_name and license_name not in license_names:
-                        license_names.append(license_name)
-                else:
-                    if '/' not in license_file:
-                        for root, _, files in os.walk(dist_info_path):
-                            if license_file in files:
-                                found_path = os.path.join(root, license_file)
-                                license_name = check_license_name(found_path, is_filepath=True)
-                                if license_name and license_name not in license_names:
-                                    license_names.append(license_name)
-        except Exception as e:
-            logger.debug(f"Failed to read license file for {package_name}: {e}")
-        return license_names
-
-    def _extract_license_from_metadata(self, metadata_text):
-        if not metadata_text:
-            return ''
-
-        parsed = self._resolve_core_metadata_license_metadata(metadata_text)
-        license_value = parsed.get('license_expression', '') or parsed.get('license', '')
-        if not license_value:
-            return ''
-        return check_UNKNOWN(check_license_name(license_value)) or ''
 
     def _normalize_package_name(self, package_name):
         return re.sub(r"[-_.]+", "-", package_name).strip().lower()
@@ -1108,17 +981,8 @@ class Pypi(PackageManager):
             license_expression = ''
 
         license_info = info.get('license', '') or ''
-        if isinstance(license_info, str):
-            license_info = license_info.strip()
-        else:
+        if not isinstance(license_info, str):
             license_info = ''
-
-        if license_info and ('\n' in license_info or '\r' in license_info):
-            detected_license = check_license_name(license_info)
-            if detected_license:
-                license_info = detected_license
-            else:
-                license_info = ''
 
         classifiers = info.get('classifiers', []) or []
         if not isinstance(classifiers, list):
@@ -1136,7 +1000,7 @@ class Pypi(PackageManager):
                 continue
 
             classifier_license = parts[-1].strip()
-            if classifier_license in {'', 'OSI Approved'}:
+            if classifier_license == '':
                 continue
             if classifier_license not in license_classifiers:
                 license_classifiers.append(classifier_license)
@@ -1187,7 +1051,7 @@ class Pypi(PackageManager):
                     parts = value.split(' :: ')
                     if len(parts) >= 2:
                         classifier_license = parts[-1].strip()
-                        if classifier_license not in {'', 'OSI Approved'} and classifier_license not in license_classifiers:
+                        if classifier_license != '' and classifier_license not in license_classifiers:
                             license_classifiers.append(classifier_license)
             elif line.startswith('License-File:'):
                 value = line.split(':', 1)[1].strip()
@@ -1867,9 +1731,7 @@ class Pypi(PackageManager):
                 oss_item.name = f"{self.package_manager_name}:{oss_init_name}"
                 oss_item.version = metadata.get('version', '')
 
-                oss_item.license = self._resolve_installed_package_license(
-                    metadata, oss_init_name, oss_item.version
-                )
+                oss_item.license = self._resolve_installed_package_license(metadata)
 
                 oss_item.download_location = f"{self.dn_url}{oss_init_name}/{oss_item.version}"
                 oss_item.homepage = self._resolve_installed_package_homepage(metadata, oss_init_name)
@@ -1896,43 +1758,9 @@ class Pypi(PackageManager):
             self.dep_items = change_dependson_to_purl(purl_dict, self.dep_items)
         return
 
-    def _resolve_installed_package_license(self, metadata, oss_init_name, version):
-        """Resolve license using priority: license_expression > license > classifier > license_file.
-
-        SPDX values (license_expression per PEP 639, then the license field) are more
-        authoritative than the human-facing 'License :: OSI Approved ::' classifier, so
-        classifiers are only consulted when neither SPDX field is present.
-        """
-        license_info = check_UNKNOWN(metadata.get('license_expression', ''))
-        if not license_info:
-            license_info = check_UNKNOWN(metadata.get('license', ''))
-            if '\n' in license_info or '\r' in license_info:
-                license_info = check_UNKNOWN(check_license_name(license_info))
-        if not license_info:
-            classifiers = metadata.get('classifier', [])
-            license_classifiers = [c for c in classifiers if c.startswith('License ::')]
-            if license_classifiers:
-                license_info_l = []
-                for license_classifier in license_classifiers:
-                    parts = license_classifier.split(' :: ')
-                    if len(parts) >= 2:
-                        license_name = parts[-1].strip()
-                        if license_name and license_name != 'OSI Approved':
-                            license_info_l.append(license_name)
-                license_info = ','.join(license_info_l)
-        if not license_info:
-            license_files_meta = metadata.get('license_file')
-            license_info_list = self.get_license_from_file(
-                oss_init_name,
-                version,
-                license_files_meta
-            )
-            if license_info_list:
-                license_info = ','.join(license_info_list)
-        license_name = check_UNKNOWN(license_info)
-        if license_name:
-            license_name = license_name.replace(';', ',')
-        return license_name
+    def _resolve_installed_package_license(self, metadata):
+        """Return the license string PyPI shows on the project page."""
+        return display_pypi_license(metadata)
 
     def _resolve_installed_package_homepage(self, metadata, oss_init_name):
         """Resolve homepage using priority: project_url 'source' > download_url > project_url 'homepage' > homepage."""
@@ -2042,6 +1870,47 @@ class Pypi(PackageManager):
                     self.relation_tree = self.get_dependencies(self.relation_tree, package)
         except Exception as e:
             logger.warning(f'Fail to parse direct dependency: {e}')
+
+
+def display_pypi_license(metadata):
+    """License text from https://docs.pypi.org/project_metadata/#license.
+
+    An SPDX license-expression is shown as-is. Otherwise legacy License trove
+    classifiers are combined with the free-text license field, cut to its first
+    line and then to 100 characters when that line is still longer.
+    """
+    if not isinstance(metadata, dict):
+        return ''
+
+    license_expression = _metadata_text(metadata.get('license_expression', ''))
+    if license_expression.strip():
+        return license_expression.strip()
+
+    classifiers = metadata.get('classifier', []) or []
+    if not isinstance(classifiers, list):
+        classifiers = []
+    license_classifier_names = []
+    for classifier in classifiers:
+        if isinstance(classifier, str) and classifier.startswith('License'):
+            license_classifier_names.append(classifier.split(' :: ')[-1])
+    license_classifiers = ', '.join(license_classifier_names)
+
+    license_text = _metadata_text(metadata.get('license', ''))
+    short_license = license_text.split('\n')[0] if license_text else ''
+    if len(short_license) > 100:
+        short_license = short_license[:100]
+
+    if license_classifiers and short_license:
+        return f'{license_classifiers} ({short_license})'
+    return license_classifiers or short_license or ''
+
+
+def _metadata_text(value):
+    """Normalize a metadata scalar the way an absent or UNKNOWN field is empty."""
+    if not isinstance(value, str):
+        return ''
+    value = check_UNKNOWN(value)
+    return value if isinstance(value, str) else ''
 
 
 def check_UNKNOWN(text):
