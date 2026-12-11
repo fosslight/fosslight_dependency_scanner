@@ -81,6 +81,34 @@ jobs:
       uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
       with:
         python-version: '3.14'
+    - name: Provide unzip for Flutter setup
+      shell: bash
+      run: |
+        if command -v unzip >/dev/null 2>&1; then
+          echo "unzip is already available"
+          exit 0
+        fi
+        shim="${RUNNER_TEMP}/unzip-shim"
+        mkdir -p "$shim"
+        printf '%s\n' \
+          '#!/bin/sh' \
+          'archive=""' \
+          'dest=""' \
+          'while [ "$#" -gt 0 ]; do' \
+          '  case "$1" in' \
+          '    -d) dest="$2"; shift 2 ;;' \
+          '    -*) shift ;;' \
+          '    *) archive="$1"; shift ;;' \
+          '  esac' \
+          'done' \
+          'if [ -z "$archive" ] || [ -z "$dest" ]; then' \
+          '  echo "usage: unzip [-q] [-o] ARCHIVE -d DIR" >&2' \
+          '  exit 2' \
+          'fi' \
+          'exec /c/Windows/System32/tar.exe -xf "$archive" -C "$dest"' \
+          > "$shim/unzip"
+        chmod +x "$shim/unzip"
+        echo "$shim" >> "$GITHUB_PATH"
     - name: Set up Flutter
       uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
       with:
