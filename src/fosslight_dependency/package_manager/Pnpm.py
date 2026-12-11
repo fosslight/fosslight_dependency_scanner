@@ -50,19 +50,23 @@ def _identity_from_lock_key(package_key):
     package_key = package_key.strip().strip("'\"")
     if not package_key:
         return None
+    body = package_key[1:] if package_key.startswith('/') else package_key
+    body = body.split('(', 1)[0]
     try:
-        if package_key.startswith('/'):
-            body = package_key[1:]
-            if body.startswith('@'):
-                scope, name, version = body.split('/', 2)
-                package_name = f'{scope}/{name}'
+        if body.startswith('@'):
+            scope, rest = body.split('/', 1)
+            if '/' in rest:
+                name, version = rest.split('/', 1)
             else:
-                package_name, version = body.split('/', 1)
-            version = version.split('_', 1)[0]
+                name, version = rest.split('@', 1)
+            package_name = f'{scope}/{name}'
+        elif '/' in body.split('@', 1)[0]:
+            package_name, version = body.split('/', 1)
         else:
-            package_name, version = package_key.split('(', 1)[0].rsplit('@', 1)
+            package_name, version = body.split('@', 1)
     except ValueError:
         return None
+    version = version.split('_', 1)[0]
     package_name = package_name.strip()
     version = version.strip()
     if not package_name or not version:
@@ -225,11 +229,9 @@ class Pnpm(PackageManager):
                 if identity:
                     self.optional_identities.add(identity)
 
-    def _is_installed(self, dep_info, identity):
+    def _is_installed(self, dep_info):
         package_path = dep_info.get('path')
-        if package_path and os.path.isdir(package_path):
-            return True
-        return identity in self.license_by_identity
+        return bool(package_path and os.path.isdir(package_path))
 
     def run_plugin(self):
         ret = True
@@ -282,7 +284,7 @@ class Pnpm(PackageManager):
             identity = (dep_name, dep_reference)
             skipped_optional = (
                 not is_local_dependency
-                and not self._is_installed(dep_info, identity)
+                and not self._is_installed(dep_info)
                 and (parent_skipped_optional or identity in self.optional_identities)
             )
             if is_local_dependency or dependency_alias not in self.project_name_list:
