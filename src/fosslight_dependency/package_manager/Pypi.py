@@ -38,6 +38,7 @@ from fosslight_util.oss_item import OssItem
 logger = logging.getLogger(constant.LOGGER_NAME)
 
 MAX_WHEEL_SIZE = 100 * 1024 * 1024
+MAX_LICENSE_MEMBER_BYTES = 1024 * 1024
 
 MAX_ERR_OUTPUT_CHARS = 2000
 
@@ -207,11 +208,7 @@ class Pypi(PackageManager):
         # build artifacts in the source tree.
         #
         # mkdtemp() gives an exclusive directory per instance. A shared path would be
-        # unsafe here: get_virtualenv_site_packages() looks at this directory before the
-        # caller-supplied activation environment, so a directory left over from an
-        # earlier run (process ids are reused) could supply license information for
-        # unrelated packages, and __del__() would remove a directory another instance is
-        # still using.
+        # unsafe: __del__() would remove a directory another instance is still using.
         self.venv_tmp_dir = tempfile.mkdtemp(prefix='fosslight_venv_')
 
     def __del__(self):
@@ -246,6 +243,12 @@ class Pypi(PackageManager):
                 return candidate
         return "python"
 
+    def set_pip_activate_cmd(self, pip_activate_cmd):
+        self.pip_activate_cmd = pip_activate_cmd
+
+    def set_pip_deactivate_cmd(self, pip_deactivate_cmd):
+        self.pip_deactivate_cmd = pip_deactivate_cmd
+
     def _venv_site_packages_candidates(self, venv_path):
         """Discover site-packages under venv_path via venv python, then filesystem scan."""
         candidates = []
@@ -269,7 +272,6 @@ class Pypi(PackageManager):
             except (OSError, subprocess.SubprocessError) as e:
                 logger.debug(f"Failed to query venv purelib: {e}")
 
-        # Windows layout and POSIX lib/python*/site-packages (any minor version)
         add(os.path.join(venv_path, 'Lib', 'site-packages'))
         lib_dir = os.path.join(venv_path, 'lib')
         if os.path.isdir(lib_dir):
@@ -282,14 +284,8 @@ class Pypi(PackageManager):
 
         return candidates
 
-    def set_pip_activate_cmd(self, pip_activate_cmd):
-        self.pip_activate_cmd = pip_activate_cmd
-
-    def set_pip_deactivate_cmd(self, pip_deactivate_cmd):
-        self.pip_deactivate_cmd = pip_deactivate_cmd
-
     def get_virtualenv_site_packages(self):
-        site_packages = ''
+        """Return the site-packages directory of the analysis venv or an activated env."""
         try:
             venv_path = self.venv_tmp_dir
             if os.path.exists(venv_path):
@@ -314,66 +310,9 @@ class Pypi(PackageManager):
                     if os.path.exists(venv_path):
                         for candidate in self._venv_site_packages_candidates(venv_path):
                             return candidate
-
-                if 'conda' in activate_cmd:
-                    site_packages = ''
         except Exception as e:
             logger.debug(f"Failed to get virtualenv site-packages: {e}")
-            site_packages = ''
-        return site_packages
-
-    def get_license_from_file(self, package_name, version, license_files_metadata=None):
-        license_names = []
-        try:
-            if not license_files_metadata:
-                return []
-            normalized_name = re.sub(r"[-_.]+", "_", package_name)
-            dist_info_name = f"{normalized_name}-{version}.dist-info"
-
-            site_packages = self.get_virtualenv_site_packages()
-            if not site_packages:
-                logger.debug("Could not find site-packages directory")
-                return []
-
-            dist_info_path = os.path.join(site_packages, dist_info_name)
-            if not os.path.exists(dist_info_path):
-                return []
-
-            metadata_path = os.path.join(dist_info_path, 'METADATA')
-            if os.path.isfile(metadata_path):
-                with open(metadata_path, 'r', encoding='utf-8', errors='ignore') as metadata_file:
-                    metadata_text = metadata_file.read()
-                metadata_license = self._extract_license_from_metadata(metadata_text)
-                if metadata_license and metadata_license not in license_names:
-                    license_names.append(metadata_license)
-
-            for license_file in license_files_metadata:
-                license_file_path = os.path.join(dist_info_path, license_file)
-                if os.path.isfile(license_file_path):
-                    license_name = check_license_name(license_file_path, is_filepath=True)
-                    if license_name and license_name not in license_names:
-                        license_names.append(license_name)
-                else:
-                    if '/' not in license_file:
-                        for root, _, files in os.walk(dist_info_path):
-                            if license_file in files:
-                                found_path = os.path.join(root, license_file)
-                                license_name = check_license_name(found_path, is_filepath=True)
-                                if license_name and license_name not in license_names:
-                                    license_names.append(license_name)
-        except Exception as e:
-            logger.debug(f"Failed to read license file for {package_name}: {e}")
-        return license_names
-
-    def _extract_license_from_metadata(self, metadata_text):
-        if not metadata_text:
-            return ''
-
-        parsed = self._resolve_core_metadata_license_metadata(metadata_text)
-        license_value = parsed.get('license_expression', '') or parsed.get('license', '')
-        if not license_value:
-            return ''
-        return check_UNKNOWN(check_license_name(license_value)) or ''
+        return ''
 
     def _normalize_package_name(self, package_name):
         return re.sub(r"[-_.]+", "-", package_name).strip().lower()
@@ -973,6 +912,7 @@ class Pypi(PackageManager):
             'classifier': [],
             'license': '',
             'license_file': [],
+            'license_file_detected': [],
             'home_page': '',
             'download_url': '',
             'project_url': [],
@@ -1038,16 +978,20 @@ class Pypi(PackageManager):
         if not wheel_urls:
             return metadata
 
-        core_metadata = self._fetch_core_metadata_from_wheel(wheel_urls)
-        if not core_metadata:
-            return metadata
+        core_metadata, wheel_path, wheel_url = self._fetch_core_metadata_from_wheel(wheel_urls)
+        try:
+            if not core_metadata:
+                return metadata
 
-        license_metadata = self._merge_uv_license_metadata({}, core_metadata)
-        metadata['license'] = license_metadata.get('license', '')
-        metadata['license_expression'] = license_metadata.get('license_expression', '')
-        metadata['classifier'] = license_metadata.get('classifier', [])
-        metadata['license_file'] = license_metadata.get('license_file', [])
-        return metadata
+            license_metadata = self._merge_uv_license_metadata({}, core_metadata)
+            metadata['license'] = license_metadata.get('license', '')
+            metadata['license_expression'] = license_metadata.get('license_expression', '')
+            metadata['classifier'] = license_metadata.get('classifier', [])
+            metadata['license_file'] = license_metadata.get('license_file', [])
+            self._attach_license_files_from_wheel(metadata, wheel_path, wheel_url)
+            return metadata
+        finally:
+            self._remove_temp_wheel(wheel_path)
 
     def _build_installed_package_entry(
         self,
@@ -1068,6 +1012,9 @@ class Pypi(PackageManager):
                 'classifier': metadata.get('classifier', default_mdata.get('classifier', []), ),
                 'license': metadata.get('license', default_mdata.get('license', ''), ),
                 'license_file': metadata.get('license_file', default_mdata.get('license_file', []), ),
+                'license_file_detected': metadata.get(
+                    'license_file_detected', default_mdata.get('license_file_detected', []),
+                ),
                 'home_page': metadata.get('home_page', default_mdata.get('home_page', ''), ),
                 'download_url': metadata.get('download_url', default_mdata.get('download_url', ''), ),
                 'project_url': metadata.get('project_url', default_mdata.get('project_url', []), ),
@@ -1108,17 +1055,8 @@ class Pypi(PackageManager):
             license_expression = ''
 
         license_info = info.get('license', '') or ''
-        if isinstance(license_info, str):
-            license_info = license_info.strip()
-        else:
+        if not isinstance(license_info, str):
             license_info = ''
-
-        if license_info and ('\n' in license_info or '\r' in license_info):
-            detected_license = check_license_name(license_info)
-            if detected_license:
-                license_info = detected_license
-            else:
-                license_info = ''
 
         classifiers = info.get('classifiers', []) or []
         if not isinstance(classifiers, list):
@@ -1136,7 +1074,7 @@ class Pypi(PackageManager):
                 continue
 
             classifier_license = parts[-1].strip()
-            if classifier_license in {'', 'OSI Approved'}:
+            if classifier_license == '':
                 continue
             if classifier_license not in license_classifiers:
                 license_classifiers.append(classifier_license)
@@ -1187,7 +1125,7 @@ class Pypi(PackageManager):
                     parts = value.split(' :: ')
                     if len(parts) >= 2:
                         classifier_license = parts[-1].strip()
-                        if classifier_license not in {'', 'OSI Approved'} and classifier_license not in license_classifiers:
+                        if classifier_license != '' and classifier_license not in license_classifiers:
                             license_classifiers.append(classifier_license)
             elif line.startswith('License-File:'):
                 value = line.split(':', 1)[1].strip()
@@ -1241,10 +1179,20 @@ class Pypi(PackageManager):
             if normalized_classifiers:
                 merged_metadata['license_classifiers'] = normalized_classifiers
 
+        detected = core_metadata.get('license_file_detected', []) or []
+        if isinstance(detected, list):
+            detected_names = [name for name in detected if isinstance(name, str) and name]
+            if detected_names:
+                merged_metadata['license_file_detected'] = detected_names
+
         return merged_metadata
 
     def _fetch_core_metadata_from_wheel(self, release_urls):
-        """Try to read wheel METADATA from the release list and return the parsed license fields."""
+        """Read wheel METADATA and return it with any wheel already downloaded.
+
+        The returned path is set only when this call downloaded the wheel to read
+        METADATA. The caller deletes that file.
+        """
         max_wheel_bytes = MAX_WHEEL_SIZE
 
         for release in release_urls:
@@ -1258,20 +1206,55 @@ class Pypi(PackageManager):
             if not isinstance(url_value, str) or not url_value:
                 continue
 
+            wheel_path = None
             try:
                 # PEP 658: a `<wheel-url>.metadata` sidecar carries just the core metadata,
                 # so prefer it to avoid downloading the whole wheel when it is available.
                 metadata_text = self._fetch_wheel_metadata_sidecar(url_value)
                 if metadata_text is None:
-                    metadata_text = self._download_wheel_metadata_text(url_value, max_wheel_bytes)
-                if metadata_text is not None:
-                    return self._resolve_core_metadata_license_metadata(metadata_text)
+                    wheel_path = self._download_wheel_file(url_value, max_wheel_bytes)
+                    if wheel_path:
+                        metadata_text = self._read_dist_info_metadata(wheel_path)
+                if metadata_text is None:
+                    self._remove_temp_wheel(wheel_path)
+                    continue
+                parsed = self._resolve_core_metadata_license_metadata(metadata_text)
+                return parsed, wheel_path, url_value
             except Exception as e:
+                self._remove_temp_wheel(wheel_path)
                 logger.debug(
                     f'Failed to fetch wheel core metadata from {url_value}: {e}'
                 )
 
-        return None
+        return None, None, None
+
+    def _remove_temp_wheel(self, wheel_path):
+        """Delete a temporary wheel file when it is still on disk."""
+        if wheel_path and os.path.exists(wheel_path):
+            os.remove(wheel_path)
+
+    def _attach_license_files_from_wheel(self, metadata, wheel_path, wheel_url):
+        """Askalono License-File entries only when the merged license text is empty."""
+        if not isinstance(metadata, dict) or display_pypi_license(metadata):
+            return
+        license_files = self._license_file_values(metadata)
+        if not license_files:
+            return
+
+        path = wheel_path
+        downloaded_here = False
+        try:
+            if not path and wheel_url:
+                path = self._download_wheel_file(wheel_url, MAX_WHEEL_SIZE)
+                downloaded_here = bool(path)
+            if not path:
+                return
+            metadata['license_file_detected'] = self._detect_licenses_in_wheel(path, license_files)
+        except Exception as e:
+            logger.debug(f'Failed to read License-File entries from wheel: {e}')
+        finally:
+            if downloaded_here:
+                self._remove_temp_wheel(path)
 
     def _fetch_wheel_metadata_sidecar(self, url_value):
         """Try the PEP 658 standalone metadata file for a wheel; return its text, or None.
@@ -1297,11 +1280,8 @@ class Pypi(PackageManager):
             logger.debug(f'No PEP 658 metadata sidecar for {url_value}: {e}')
             return None
 
-    def _download_wheel_metadata_text(self, url_value, max_wheel_bytes):
-        """Download a wheel file and return its dist-info METADATA text.
-
-        Returns None if the wheel is oversized (by Content-Length) or has no METADATA member.
-        """
+    def _download_wheel_file(self, url_value, max_wheel_bytes):
+        """Download a wheel and return its temp path, or None when it is skipped."""
         req = urllib.request.Request(
             url_value,
             headers={
@@ -1318,14 +1298,22 @@ class Pypi(PackageManager):
                         return None
                 except ValueError:
                     pass
+            return self._save_response_to_tempfile(response, max_wheel_bytes)
 
-            wheel_path = None
-            try:
-                wheel_path = self._save_response_to_tempfile(response, max_wheel_bytes)
-                return self._read_dist_info_metadata(wheel_path)
-            finally:
-                if wheel_path and os.path.exists(wheel_path):
-                    os.remove(wheel_path)
+    def _download_wheel_metadata_text(self, url_value, max_wheel_bytes):
+        """Download a wheel file and return its dist-info METADATA text.
+
+        Returns None if the wheel is oversized (by Content-Length) or has no METADATA member.
+        """
+        wheel_path = None
+        try:
+            wheel_path = self._download_wheel_file(url_value, max_wheel_bytes)
+            if not wheel_path:
+                return None
+            return self._read_dist_info_metadata(wheel_path)
+        finally:
+            if wheel_path and os.path.exists(wheel_path):
+                os.remove(wheel_path)
 
     def _save_response_to_tempfile(self, response, max_wheel_bytes):
         """Stream a urllib response body into a temp file, enforcing a maximum size.
@@ -1361,6 +1349,162 @@ class Pypi(PackageManager):
                     continue
                 return wheel_archive.read(archive_name).decode('utf-8', 'ignore')
         return None
+
+    def _detect_licenses_in_wheel(self, wheel_path, license_files):
+        """Askalono each License-File member inside a wheel dist-info."""
+        detected = []
+        with zipfile.ZipFile(wheel_path) as wheel_archive:
+            names = wheel_archive.namelist()
+            dist_prefix = ''
+            for archive_name in names:
+                if archive_name.endswith('.dist-info/METADATA'):
+                    dist_prefix = archive_name[:-len('METADATA')]
+                    break
+            if not dist_prefix:
+                return []
+            name_set = set(names)
+            for license_file in license_files:
+                members, first_only = self._license_members(
+                    names, name_set, dist_prefix, license_file,
+                )
+                for member in members:
+                    text = self._read_bounded_zip_member(
+                        wheel_archive, member, MAX_LICENSE_MEMBER_BYTES,
+                    )
+                    if text is None:
+                        continue
+                    self._append_detected_license(detected, text)
+                    if first_only:
+                        break
+        return detected
+
+    def _read_bounded_zip_member(self, archive, member, limit):
+        """Return member text, or None when decompressed content exceeds limit."""
+        if archive.getinfo(member).file_size > limit:
+            logger.debug(f'Skipping oversized license member {member}')
+            return None
+        with archive.open(member, 'r') as src:
+            data = src.read(limit + 1)
+        if len(data) > limit:
+            logger.debug(f'Skipping oversized license member {member}')
+            return None
+        return data.decode('utf-8', 'ignore')
+
+    def _license_members(self, names, name_set, dist_prefix, license_file):
+        """Return wheel members for one License-File value."""
+        rel = license_file.replace('\\', '/').strip().lstrip('/')
+        if not rel or '..' in rel.split('/'):
+            return [], True
+        direct = [
+            member for member in (f'{dist_prefix}licenses/{rel}', f'{dist_prefix}{rel}')
+            if member in name_set
+        ]
+        if direct or '/' in rel:
+            return direct, True
+        found = []
+        for archive_name in names:
+            if archive_name.endswith('/') or not archive_name.startswith(dist_prefix):
+                continue
+            if archive_name.rsplit('/', 1)[-1] == rel:
+                found.append(archive_name)
+        return found, False
+
+    def _license_file_values(self, metadata):
+        """Return License-File paths from metadata, preserving order."""
+        values = []
+        for key in ('license_file', 'license_files'):
+            raw = metadata.get(key)
+            if isinstance(raw, str):
+                raw = [raw]
+            if not isinstance(raw, list):
+                continue
+            for item in raw:
+                if isinstance(item, str) and item.strip() and item.strip() not in values:
+                    values.append(item.strip())
+        return values
+
+    def _detect_licenses_from_dist_info(self, metadata):
+        """Askalono License-File entries under the installed dist-info directory."""
+        license_files = self._license_file_values(metadata)
+        if not license_files:
+            return []
+        package_name = metadata.get('name', '') or ''
+        version = metadata.get('version', '') or ''
+        if not package_name or not version:
+            return []
+        site_packages = self.get_virtualenv_site_packages()
+        if not site_packages:
+            return []
+        dist_info = self._installed_dist_info(site_packages, package_name, version)
+        if not dist_info:
+            return []
+
+        detected = []
+        for license_file in license_files:
+            paths, first_only = self._license_paths(dist_info, license_file)
+            for path in paths:
+                try:
+                    oversized = os.path.getsize(path) > MAX_LICENSE_MEMBER_BYTES
+                except OSError as e:
+                    logger.debug(f'Failed to read license file for askalono: {e}')
+                    continue
+                if oversized:
+                    logger.debug(f'Skipping oversized license file {path}')
+                    continue
+                self._append_detected_license(detected, path, is_filepath=True)
+                if first_only:
+                    break
+        return detected
+
+    def _installed_dist_info(self, site_packages, package_name, version):
+        """Return the installed dist-info directory, preferring the normalized name."""
+        names = []
+        for name in (
+            self._normalize_package_name(package_name).replace('-', '_'),
+            re.sub(r'[-_.]+', '_', package_name),
+        ):
+            if name and name not in names:
+                names.append(name)
+        for name in names:
+            dist_info = os.path.join(site_packages, f'{name}-{version}.dist-info')
+            if os.path.isdir(dist_info):
+                return dist_info
+        return ''
+
+    def _license_paths(self, dist_info, license_file):
+        """Resolve one License-File value to files under dist_info."""
+        rel = license_file.replace('\\', '/').strip().lstrip('/')
+        if not rel or '..' in rel.split('/'):
+            return [], True
+        relative_parts = rel.split('/')
+        root = os.path.normpath(dist_info)
+        direct = []
+        for parts in (['licenses', *relative_parts], relative_parts):
+            path = os.path.normpath(os.path.join(dist_info, *parts))
+            if os.path.commonpath([root, path]) != root:
+                continue
+            if os.path.isfile(path):
+                direct.append(path)
+        if direct or '/' in rel:
+            return direct, True
+        found = []
+        for root, _, files in os.walk(dist_info):
+            if rel in files:
+                found.append(os.path.join(root, rel))
+        return found, False
+
+    def _append_detected_license(self, detected, source, is_filepath=False):
+        """Append an askalono license name when it is new."""
+        try:
+            if is_filepath and os.path.getsize(source) > MAX_LICENSE_MEMBER_BYTES:
+                logger.debug(f'Skipping oversized license file {source}')
+                return
+            license_name = check_license_name(source, is_filepath=is_filepath)
+        except Exception as e:
+            logger.debug(f'Failed to read license file for askalono: {e}')
+            return
+        if license_name and license_name not in detected:
+            detected.append(license_name)
 
     def _fetch_pypi_metadata(self, package_name, package_version, wheel_urls=None):
         url = (
@@ -1398,15 +1542,26 @@ class Pypi(PackageManager):
 
         info = data.get('info', {}) or {}
         core_metadata = None
-        if isinstance(wheel_urls, list) and wheel_urls:
-            core_metadata = self._fetch_core_metadata_from_wheel(wheel_urls)
+        wheel_path = None
+        wheel_url = None
+        try:
+            if isinstance(wheel_urls, list) and wheel_urls:
+                core_metadata, wheel_path, wheel_url = self._fetch_core_metadata_from_wheel(wheel_urls)
 
-        if not core_metadata:
-            release_urls = data.get('urls', []) or []
-            if isinstance(release_urls, list):
-                core_metadata = self._fetch_core_metadata_from_wheel(release_urls)
+            if not core_metadata:
+                self._remove_temp_wheel(wheel_path)
+                wheel_path = None
+                wheel_url = None
+                release_urls = data.get('urls', []) or []
+                if isinstance(release_urls, list) and release_urls:
+                    core_metadata, wheel_path, wheel_url = self._fetch_core_metadata_from_wheel(
+                        release_urls
+                    )
 
-        license_metadata = self._merge_uv_license_metadata(info, core_metadata)
+            license_metadata = self._merge_uv_license_metadata(info, core_metadata)
+            self._attach_license_files_from_wheel(license_metadata, wheel_path, wheel_url)
+        finally:
+            self._remove_temp_wheel(wheel_path)
 
         project_urls = info.get('project_urls', {}) or {}
         if not isinstance(project_urls, dict):
@@ -1430,6 +1585,7 @@ class Pypi(PackageManager):
             'license_expression': license_metadata.get('license_expression', ''),
             'classifier': license_metadata.get('classifier', []),
             'license_file': license_metadata.get('license_file', []),
+            'license_file_detected': license_metadata.get('license_file_detected', []),
             'home_page': home_page,
             'download_url': download_url,
             'project_url': project_url_list,
@@ -1867,9 +2023,10 @@ class Pypi(PackageManager):
                 oss_item.name = f"{self.package_manager_name}:{oss_init_name}"
                 oss_item.version = metadata.get('version', '')
 
-                oss_item.license = self._resolve_installed_package_license(
-                    metadata, oss_init_name, oss_item.version
-                )
+                # OssItem splits a string license on commas and drops order.
+                # Keep the combined PyPI license text as a single value.
+                license_name = self._resolve_installed_package_license(metadata)
+                oss_item.license = [license_name] if license_name else ''
 
                 oss_item.download_location = f"{self.dn_url}{oss_init_name}/{oss_item.version}"
                 oss_item.homepage = self._resolve_installed_package_homepage(metadata, oss_init_name)
@@ -1896,43 +2053,17 @@ class Pypi(PackageManager):
             self.dep_items = change_dependson_to_purl(purl_dict, self.dep_items)
         return
 
-    def _resolve_installed_package_license(self, metadata, oss_init_name, version):
-        """Resolve license using priority: license_expression > license > classifier > license_file.
-
-        SPDX values (license_expression per PEP 639, then the license field) are more
-        authoritative than the human-facing 'License :: OSI Approved ::' classifier, so
-        classifiers are only consulted when neither SPDX field is present.
-        """
-        license_info = check_UNKNOWN(metadata.get('license_expression', ''))
-        if not license_info:
-            license_info = check_UNKNOWN(metadata.get('license', ''))
-            if '\n' in license_info or '\r' in license_info:
-                license_info = check_UNKNOWN(check_license_name(license_info))
-        if not license_info:
-            classifiers = metadata.get('classifier', [])
-            license_classifiers = [c for c in classifiers if c.startswith('License ::')]
-            if license_classifiers:
-                license_info_l = []
-                for license_classifier in license_classifiers:
-                    parts = license_classifier.split(' :: ')
-                    if len(parts) >= 2:
-                        license_name = parts[-1].strip()
-                        if license_name and license_name != 'OSI Approved':
-                            license_info_l.append(license_name)
-                license_info = ','.join(license_info_l)
-        if not license_info:
-            license_files_meta = metadata.get('license_file')
-            license_info_list = self.get_license_from_file(
-                oss_init_name,
-                version,
-                license_files_meta
-            )
-            if license_info_list:
-                license_info = ','.join(license_info_list)
-        license_name = check_UNKNOWN(license_info)
+    def _resolve_installed_package_license(self, metadata):
+        """Return the PyPI sidebar license, or askalono names from License-File."""
+        license_name = display_pypi_license(metadata)
         if license_name:
-            license_name = license_name.replace(';', ',')
-        return license_name
+            return license_name
+        detected = self._detect_licenses_from_dist_info(metadata)
+        if not detected:
+            stored = metadata.get('license_file_detected', []) or []
+            if isinstance(stored, list):
+                detected = [name for name in stored if isinstance(name, str) and name]
+        return ','.join(detected)
 
     def _resolve_installed_package_homepage(self, metadata, oss_init_name):
         """Resolve homepage using priority: project_url 'source' > download_url > project_url 'homepage' > homepage."""
@@ -2042,6 +2173,49 @@ class Pypi(PackageManager):
                     self.relation_tree = self.get_dependencies(self.relation_tree, package)
         except Exception as e:
             logger.warning(f'Fail to parse direct dependency: {e}')
+
+
+def display_pypi_license(metadata):
+    """License text shown on the PyPI project page.
+
+    An SPDX license-expression is shown as-is. Otherwise legacy License trove
+    classifiers are combined with the free-text license field. That field keeps
+    the first line split on ``\n``. When that split does not shorten the
+    original text and the line is longer than 100 characters, it is cut to 100
+    characters and ``...`` is appended.
+    """
+    if not isinstance(metadata, dict):
+        return ''
+
+    license_expression = _metadata_text(metadata.get('license_expression', ''))
+    if license_expression.strip():
+        return license_expression.strip()
+
+    classifiers = metadata.get('classifier', []) or []
+    if not isinstance(classifiers, list):
+        classifiers = []
+    license_classifier_names = []
+    for classifier in classifiers:
+        if isinstance(classifier, str) and classifier.startswith('License'):
+            license_classifier_names.append(classifier.split(' :: ')[-1])
+    license_classifiers = ', '.join(license_classifier_names)
+
+    license_text = _metadata_text(metadata.get('license', ''))
+    short_license = license_text.split('\n')[0] if license_text else ''
+    if len(short_license) > 100 and short_license == license_text:
+        short_license = short_license[:100] + '...'
+
+    if license_classifiers and short_license:
+        return f'{license_classifiers} ({short_license})'
+    return license_classifiers or short_license or ''
+
+
+def _metadata_text(value):
+    """Normalize a metadata scalar the way an absent or UNKNOWN field is empty."""
+    if not isinstance(value, str):
+        return ''
+    value = check_UNKNOWN(value)
+    return value if isinstance(value, str) else ''
 
 
 def check_UNKNOWN(text):
