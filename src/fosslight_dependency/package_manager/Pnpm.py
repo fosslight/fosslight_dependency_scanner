@@ -105,6 +105,7 @@ class Pnpm(PackageManager):
         self.dep_item_by_identity = {}
         self.license_by_identity = {}
         self.optional_identities = set()
+        self.installed_identities = set()
         self.flag_tmp_node_modules = False
 
     def _resolve_dependency(self, dep_name, dep_info, base_dir):
@@ -209,6 +210,7 @@ class Pnpm(PackageManager):
         self.optional_identities = set()
         lock_path = self._find_lockfile()
         if not lock_path:
+            logger.warning('pnpm-lock.yaml was not found. Continue without optional package marks.')
             return
         try:
             with open(lock_path, encoding='utf8') as lock_file:
@@ -282,9 +284,12 @@ class Pnpm(PackageManager):
             is_local_dependency = _is_local_reference(dep_info)
             dep_name, dep_reference = self._resolve_dependency(dep_name, dep_info, base_dir)
             identity = (dep_name, dep_reference)
+            if not is_local_dependency and self._is_installed(dep_info):
+                self.installed_identities.add(identity)
+            known_installed = identity in self.installed_identities
             skipped_optional = (
                 not is_local_dependency
-                and not self._is_installed(dep_info)
+                and not known_installed
                 and (parent_skipped_optional or identity in self.optional_identities)
             )
             if is_local_dependency or dependency_alias not in self.project_name_list:
@@ -292,16 +297,18 @@ class Pnpm(PackageManager):
                 dep_item = self.dep_item_by_identity.get(identity)
                 is_direct = dependency_alias in self.direct_dep_list or dep_name in self.direct_dep_list
                 if dep_item:
-                    if is_direct or skipped_optional or any(
+                    already_marked = any(
                         optional_not_installed in (existing_oss.comment or '')
                         for existing_oss in dep_item.oss_items
-                    ):
+                    )
+                    show_uninstalled = (not known_installed) and (skipped_optional or already_marked)
+                    if is_direct or show_uninstalled or already_marked:
                         for existing_oss in dep_item.oss_items:
-                            rebuilt = _relation_comment(existing_oss.comment, is_direct, skipped_optional)
+                            rebuilt = _relation_comment(existing_oss.comment, is_direct, show_uninstalled)
                             if rebuilt != (existing_oss.comment or ''):
                                 existing_oss.comment = ''
                                 existing_oss.comment = rebuilt
-                            existing_oss.exclude = skipped_optional
+                            existing_oss.exclude = show_uninstalled
                 else:
                     self.pkg_list.setdefault(dep_name, []).append(dep_reference)
                     dep_item = DependencyItem()
