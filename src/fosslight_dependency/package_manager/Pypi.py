@@ -38,6 +38,7 @@ from fosslight_util.oss_item import OssItem
 logger = logging.getLogger(constant.LOGGER_NAME)
 
 MAX_WHEEL_SIZE = 100 * 1024 * 1024
+MAX_LICENSE_MEMBER_BYTES = 1024 * 1024
 
 MAX_ERR_OUTPUT_CHARS = 2000
 
@@ -1364,9 +1365,25 @@ class Pypi(PackageManager):
             name_set = set(names)
             for license_file in license_files:
                 for member in self._license_members(names, name_set, dist_prefix, license_file):
-                    text = wheel_archive.read(member).decode('utf-8', 'ignore')
+                    text = self._read_bounded_zip_member(
+                        wheel_archive, member, MAX_LICENSE_MEMBER_BYTES,
+                    )
+                    if text is None:
+                        continue
                     self._append_detected_license(detected, text)
         return detected
+
+    def _read_bounded_zip_member(self, archive, member, limit):
+        """Return member text, or None when decompressed content exceeds limit."""
+        if archive.getinfo(member).file_size > limit:
+            logger.debug(f'Skipping oversized license member {member}')
+            return None
+        with archive.open(member, 'r') as src:
+            data = src.read(limit + 1)
+        if len(data) > limit:
+            logger.debug(f'Skipping oversized license member {member}')
+            return None
+        return data.decode('utf-8', 'ignore')
 
     def _license_members(self, names, name_set, dist_prefix, license_file):
         """Return wheel members for one License-File value."""
@@ -1374,8 +1391,10 @@ class Pypi(PackageManager):
         if not rel or '..' in rel.split('/'):
             return []
         if '/' in rel:
-            member = dist_prefix + rel
-            return [member] if member in name_set else []
+            for member in (f'{dist_prefix}licenses/{rel}', f'{dist_prefix}{rel}'):
+                if member in name_set:
+                    return [member]
+            return []
         found = []
         for archive_name in names:
             if archive_name.endswith('/') or not archive_name.startswith(dist_prefix):
@@ -1410,9 +1429,8 @@ class Pypi(PackageManager):
         site_packages = self.get_virtualenv_site_packages()
         if not site_packages:
             return []
-        dist_name = re.sub(r'[-_.]+', '_', package_name) + f'-{version}.dist-info'
-        dist_info = os.path.join(site_packages, dist_name)
-        if not os.path.isdir(dist_info):
+        dist_info = self._installed_dist_info(site_packages, package_name, version)
+        if not dist_info:
             return []
 
         detected = []
@@ -1421,16 +1439,36 @@ class Pypi(PackageManager):
                 self._append_detected_license(detected, path, is_filepath=True)
         return detected
 
+    def _installed_dist_info(self, site_packages, package_name, version):
+        """Return the installed dist-info directory, preferring the normalized name."""
+        names = []
+        for name in (
+            self._normalize_package_name(package_name).replace('-', '_'),
+            re.sub(r'[-_.]+', '_', package_name),
+        ):
+            if name and name not in names:
+                names.append(name)
+        for name in names:
+            dist_info = os.path.join(site_packages, f'{name}-{version}.dist-info')
+            if os.path.isdir(dist_info):
+                return dist_info
+        return ''
+
     def _license_paths(self, dist_info, license_file):
         """Resolve one License-File value to files under dist_info."""
         rel = license_file.replace('\\', '/').strip().lstrip('/')
         if not rel or '..' in rel.split('/'):
             return []
         if '/' in rel:
-            path = os.path.normpath(os.path.join(dist_info, *rel.split('/')))
-            if os.path.commonpath([os.path.normpath(dist_info), path]) != os.path.normpath(dist_info):
-                return []
-            return [path] if os.path.isfile(path) else []
+            relative_parts = rel.split('/')
+            root = os.path.normpath(dist_info)
+            for parts in (['licenses', *relative_parts], relative_parts):
+                path = os.path.normpath(os.path.join(dist_info, *parts))
+                if os.path.commonpath([root, path]) != root:
+                    continue
+                if os.path.isfile(path):
+                    return [path]
+            return []
         found = []
         for root, _, files in os.walk(dist_info):
             if rel in files:
@@ -1440,6 +1478,9 @@ class Pypi(PackageManager):
     def _append_detected_license(self, detected, source, is_filepath=False):
         """Append an askalono license name when it is new."""
         try:
+            if is_filepath and os.path.getsize(source) > MAX_LICENSE_MEMBER_BYTES:
+                logger.debug(f'Skipping oversized license file {source}')
+                return
             license_name = check_license_name(source, is_filepath=is_filepath)
         except Exception as e:
             logger.debug(f'Failed to read license file for askalono: {e}')

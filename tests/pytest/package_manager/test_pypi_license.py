@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from fosslight_dependency.package_manager.Pypi import Pypi
+from fosslight_dependency.package_manager.Pypi import Pypi, display_pypi_license
 
 pytestmark = [pytest.mark.ubuntu, pytest.mark.windows, pytest.mark.macos]
 
@@ -209,3 +209,199 @@ def test_empty_license_downloads_wheel_once(pypi, tmp_path, monkeypatch):
     assert downloads == [WHEEL_URL]
     assert metadata['license_file_detected'] == ['MIT']
     assert not os.path.exists(tmp_path / 'copy-1.whl')
+
+
+def test_wheel_license_path_prefers_licenses_directory(pypi, tmp_path, monkeypatch):
+    wheel_path = tmp_path / 'demo.whl'
+    _wheel(
+        wheel_path,
+        'License-File: legal/LICENSE\n',
+        {
+            'demo_pkg-1.0.dist-info/licenses/legal/LICENSE': 'mit-body',
+            'demo_pkg-1.0.dist-info/legal/LICENSE': 'apache-body',
+        },
+    )
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+
+    assert pypi._detect_licenses_in_wheel(str(wheel_path), ['legal/LICENSE']) == ['MIT']
+
+
+def test_wheel_license_path_falls_back_without_licenses_directory(pypi, tmp_path, monkeypatch):
+    wheel_path = tmp_path / 'demo.whl'
+    _wheel(
+        wheel_path,
+        'License-File: legal/LICENSE\n',
+        {'demo_pkg-1.0.dist-info/legal/LICENSE': 'apache-body'},
+    )
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+
+    assert pypi._detect_licenses_in_wheel(str(wheel_path), ['legal/LICENSE']) == ['Apache-2.0']
+
+
+def test_installed_license_uses_normalized_name_and_licenses_directory(pypi, tmp_path, monkeypatch):
+    site = tmp_path / 'site-packages'
+    standard = site / 'demo_pkg-1.0.dist-info' / 'licenses' / 'legal'
+    legacy = site / 'demo_pkg-1.0.dist-info' / 'legal'
+    standard.mkdir(parents=True)
+    legacy.mkdir(parents=True)
+    (standard / 'LICENSE').write_text('mit-body', encoding='utf-8')
+    (legacy / 'LICENSE').write_text('apache-body', encoding='utf-8')
+    monkeypatch.setattr(pypi, 'get_virtualenv_site_packages', lambda: str(site))
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+
+    for name in ('Demo-Pkg', 'demo-pkg'):
+        assert pypi._resolve_installed_package_license({
+            'name': name,
+            'version': '1.0',
+            'license_file': ['legal/LICENSE'],
+        }) == 'MIT'
+
+
+def test_installed_license_keeps_historical_directory_spelling(pypi, tmp_path, monkeypatch):
+    site = tmp_path / 'site-packages'
+    dist = site / 'Demo_Pkg-1.0.dist-info' / 'licenses' / 'legal'
+    dist.mkdir(parents=True)
+    (dist / 'LICENSE').write_text('mit-body', encoding='utf-8')
+    monkeypatch.setattr(pypi, 'get_virtualenv_site_packages', lambda: str(site))
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+
+    assert pypi._resolve_installed_package_license({
+        'name': 'Demo-Pkg',
+        'version': '1.0',
+        'license_file': ['legal/LICENSE'],
+    }) == 'MIT'
+
+
+def test_oversized_license_member_is_not_decoded(pypi):
+    class Archive:
+        def __init__(self, file_size, payload):
+            self.file_size = file_size
+            self.payload = payload
+            self.opened = False
+
+        def getinfo(self, member):
+            return type('Info', (), {'file_size': self.file_size})()
+
+        def open(self, member, mode='r'):
+            self.opened = True
+            return io.BytesIO(self.payload)
+
+    declared = Archive(9, b'mit-body')
+    assert pypi._read_bounded_zip_member(declared, 'LICENSE', 8) is None
+    assert declared.opened is False
+
+    expanded = Archive(0, b'mit-body-extra')
+    assert pypi._read_bounded_zip_member(expanded, 'LICENSE', 8) is None
+    assert expanded.opened is True
+
+    assert pypi._read_bounded_zip_member(Archive(3, b'MIT'), 'LICENSE', 8) == 'MIT'
+
+
+def test_oversized_wheel_license_member_is_skipped(pypi, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.MAX_LICENSE_MEMBER_BYTES',
+        12,
+    )
+    wheel_path = tmp_path / 'demo.whl'
+    _wheel(
+        wheel_path,
+        'License-File: licenses/LICENSE\nLicense-File: COPYING\n',
+        {
+            'demo_pkg-1.0.dist-info/licenses/LICENSE': 'mit-body-extra',
+            'demo_pkg-1.0.dist-info/licenses/COPYING': 'apache-body',
+        },
+    )
+    seen = []
+
+    def detect(source, is_filepath=False):
+        seen.append(source)
+        return _names_for_text(source, is_filepath)
+
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        detect,
+    )
+
+    assert pypi._detect_licenses_in_wheel(
+        str(wheel_path),
+        ['licenses/LICENSE', 'COPYING'],
+    ) == ['Apache-2.0']
+    assert seen == ['apache-body']
+
+
+def test_oversized_installed_license_file_is_skipped(pypi, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.MAX_LICENSE_MEMBER_BYTES',
+        12,
+    )
+    site = tmp_path / 'site-packages'
+    dist = site / 'demo_pkg-1.0.dist-info'
+    (dist / 'licenses').mkdir(parents=True)
+    (dist / 'licenses' / 'LICENSE').write_text('mit-body-extra', encoding='utf-8')
+    (dist / 'COPYING').write_text('apache-body', encoding='utf-8')
+    monkeypatch.setattr(pypi, 'get_virtualenv_site_packages', lambda: str(site))
+    seen = []
+
+    def detect(source, is_filepath=False):
+        seen.append(source)
+        return _names_for_text(source, is_filepath)
+
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        detect,
+    )
+
+    assert pypi._resolve_installed_package_license({
+        'name': 'demo-pkg',
+        'version': '1.0',
+        'license_file': ['licenses/LICENSE', 'COPYING'],
+    }) == 'Apache-2.0'
+    assert [os.path.basename(path) for path in seen] == ['COPYING']
+
+
+def test_license_expression_is_shown_alone():
+    assert display_pypi_license({
+        'license_expression': 'MIT OR Apache-2.0',
+        'license': 'should-not-appear',
+        'classifier': ['License :: OSI Approved :: MIT License'],
+    }) == 'MIT OR Apache-2.0'
+
+
+def test_classifier_and_first_license_line_are_combined():
+    assert display_pypi_license({
+        'classifier': [
+            'Development Status :: 5 - Production/Stable',
+            'License :: OSI Approved :: MIT License',
+            'License :: OSI Approved :: Apache Software License',
+        ],
+        'license': 'see LICENSE\nfull text',
+    }) == 'MIT License, Apache Software License (see LICENSE)'
+
+
+def test_single_line_license_over_100_chars_is_truncated():
+    assert display_pypi_license({'license': 'a' * 100}) == 'a' * 100
+    assert display_pypi_license({'license': 'a' * 101}) == ('a' * 100) + '...'
+
+
+def test_long_first_line_after_newline_is_kept():
+    first_line = 'b' * 101
+    assert display_pypi_license({'license': first_line + '\nrest'}) == first_line
+
+
+def test_unknown_license_fields_are_empty():
+    assert display_pypi_license({
+        'license_expression': 'UNKNOWN',
+        'license': 'UNKNOWN',
+    }) == ''
