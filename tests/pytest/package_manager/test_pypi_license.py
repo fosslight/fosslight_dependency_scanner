@@ -244,6 +244,95 @@ def test_wheel_license_path_falls_back_without_licenses_directory(pypi, tmp_path
     assert pypi._detect_licenses_in_wheel(str(wheel_path), ['legal/LICENSE']) == ['Apache-2.0']
 
 
+def test_bare_license_filename_prefers_licenses_directory(pypi, tmp_path, monkeypatch):
+    wheel_path = tmp_path / 'demo.whl'
+    _wheel(
+        wheel_path,
+        'License-File: LICENSE\n',
+        {
+            'demo_pkg-1.0.dist-info/licenses/LICENSE': 'mit-body',
+            'demo_pkg-1.0.dist-info/LICENSE': 'apache-body',
+        },
+    )
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+
+    assert pypi._detect_licenses_in_wheel(str(wheel_path), ['LICENSE']) == ['MIT']
+
+
+def test_installed_bare_license_filename_prefers_licenses_directory(pypi, tmp_path, monkeypatch):
+    site = tmp_path / 'site-packages'
+    dist = site / 'demo_pkg-1.0.dist-info'
+    (dist / 'licenses').mkdir(parents=True)
+    (dist / 'licenses' / 'LICENSE').write_text('mit-body', encoding='utf-8')
+    (dist / 'LICENSE').write_text('apache-body', encoding='utf-8')
+    monkeypatch.setattr(pypi, 'get_virtualenv_site_packages', lambda: str(site))
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+
+    assert pypi._resolve_installed_package_license({
+        'name': 'demo-pkg',
+        'version': '1.0',
+        'license_file': ['LICENSE'],
+    }) == 'MIT'
+
+
+def test_oversized_preferred_license_uses_the_next_location(pypi, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.MAX_LICENSE_MEMBER_BYTES',
+        12,
+    )
+    wheel_path = tmp_path / 'demo.whl'
+    _wheel(
+        wheel_path,
+        'License-File: LICENSE\n',
+        {
+            'demo_pkg-1.0.dist-info/licenses/LICENSE': 'mit-body-extra',
+            'demo_pkg-1.0.dist-info/LICENSE': 'apache-body',
+        },
+    )
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+    assert pypi._detect_licenses_in_wheel(str(wheel_path), ['LICENSE']) == ['Apache-2.0']
+
+    site = tmp_path / 'site-packages'
+    dist = site / 'demo_pkg-1.0.dist-info'
+    (dist / 'licenses').mkdir(parents=True)
+    (dist / 'licenses' / 'LICENSE').write_text('mit-body-extra', encoding='utf-8')
+    (dist / 'LICENSE').write_text('apache-body', encoding='utf-8')
+    monkeypatch.setattr(pypi, 'get_virtualenv_site_packages', lambda: str(site))
+    assert pypi._resolve_installed_package_license({
+        'name': 'demo-pkg',
+        'version': '1.0',
+        'license_file': ['LICENSE'],
+    }) == 'Apache-2.0'
+
+
+def test_bare_license_filename_uses_root_before_nested_files(pypi, tmp_path, monkeypatch):
+    site = tmp_path / 'site-packages'
+    dist = site / 'demo_pkg-1.0.dist-info'
+    (dist / 'nested').mkdir(parents=True)
+    (dist / 'LICENSE').write_text('apache-body', encoding='utf-8')
+    (dist / 'nested' / 'LICENSE').write_text('mit-body', encoding='utf-8')
+    monkeypatch.setattr(pypi, 'get_virtualenv_site_packages', lambda: str(site))
+    monkeypatch.setattr(
+        'fosslight_dependency.package_manager.Pypi.check_license_name',
+        _names_for_text,
+    )
+
+    assert pypi._resolve_installed_package_license({
+        'name': 'demo-pkg',
+        'version': '1.0',
+        'license_file': ['LICENSE'],
+    }) == 'Apache-2.0'
+
+
 def test_installed_license_uses_normalized_name_and_licenses_directory(pypi, tmp_path, monkeypatch):
     site = tmp_path / 'site-packages'
     standard = site / 'demo_pkg-1.0.dist-info' / 'licenses' / 'legal'

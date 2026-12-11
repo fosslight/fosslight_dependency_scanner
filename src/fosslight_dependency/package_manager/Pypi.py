@@ -1364,13 +1364,18 @@ class Pypi(PackageManager):
                 return []
             name_set = set(names)
             for license_file in license_files:
-                for member in self._license_members(names, name_set, dist_prefix, license_file):
+                members, first_only = self._license_members(
+                    names, name_set, dist_prefix, license_file,
+                )
+                for member in members:
                     text = self._read_bounded_zip_member(
                         wheel_archive, member, MAX_LICENSE_MEMBER_BYTES,
                     )
                     if text is None:
                         continue
                     self._append_detected_license(detected, text)
+                    if first_only:
+                        break
         return detected
 
     def _read_bounded_zip_member(self, archive, member, limit):
@@ -1389,19 +1394,20 @@ class Pypi(PackageManager):
         """Return wheel members for one License-File value."""
         rel = license_file.replace('\\', '/').strip().lstrip('/')
         if not rel or '..' in rel.split('/'):
-            return []
-        if '/' in rel:
-            for member in (f'{dist_prefix}licenses/{rel}', f'{dist_prefix}{rel}'):
-                if member in name_set:
-                    return [member]
-            return []
+            return [], True
+        direct = [
+            member for member in (f'{dist_prefix}licenses/{rel}', f'{dist_prefix}{rel}')
+            if member in name_set
+        ]
+        if direct or '/' in rel:
+            return direct, True
         found = []
         for archive_name in names:
             if archive_name.endswith('/') or not archive_name.startswith(dist_prefix):
                 continue
             if archive_name.rsplit('/', 1)[-1] == rel:
                 found.append(archive_name)
-        return found
+        return found, False
 
     def _license_file_values(self, metadata):
         """Return License-File paths from metadata, preserving order."""
@@ -1435,8 +1441,19 @@ class Pypi(PackageManager):
 
         detected = []
         for license_file in license_files:
-            for path in self._license_paths(dist_info, license_file):
+            paths, first_only = self._license_paths(dist_info, license_file)
+            for path in paths:
+                try:
+                    oversized = os.path.getsize(path) > MAX_LICENSE_MEMBER_BYTES
+                except OSError as e:
+                    logger.debug(f'Failed to read license file for askalono: {e}')
+                    continue
+                if oversized:
+                    logger.debug(f'Skipping oversized license file {path}')
+                    continue
                 self._append_detected_license(detected, path, is_filepath=True)
+                if first_only:
+                    break
         return detected
 
     def _installed_dist_info(self, site_packages, package_name, version):
@@ -1458,22 +1475,23 @@ class Pypi(PackageManager):
         """Resolve one License-File value to files under dist_info."""
         rel = license_file.replace('\\', '/').strip().lstrip('/')
         if not rel or '..' in rel.split('/'):
-            return []
-        if '/' in rel:
-            relative_parts = rel.split('/')
-            root = os.path.normpath(dist_info)
-            for parts in (['licenses', *relative_parts], relative_parts):
-                path = os.path.normpath(os.path.join(dist_info, *parts))
-                if os.path.commonpath([root, path]) != root:
-                    continue
-                if os.path.isfile(path):
-                    return [path]
-            return []
+            return [], True
+        relative_parts = rel.split('/')
+        root = os.path.normpath(dist_info)
+        direct = []
+        for parts in (['licenses', *relative_parts], relative_parts):
+            path = os.path.normpath(os.path.join(dist_info, *parts))
+            if os.path.commonpath([root, path]) != root:
+                continue
+            if os.path.isfile(path):
+                direct.append(path)
+        if direct or '/' in rel:
+            return direct, True
         found = []
         for root, _, files in os.walk(dist_info):
             if rel in files:
                 found.append(os.path.join(root, rel))
-        return found
+        return found, False
 
     def _append_detected_license(self, detected, source, is_filepath=False):
         """Append an askalono license name when it is new."""
