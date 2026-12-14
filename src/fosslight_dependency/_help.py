@@ -50,10 +50,11 @@ _HELP_MESSAGE_DEPENDENCY = f"""
     --direct <True|False>        Print direct/transitive dependency type
                                  Choose True or False (default: True)
     --notice                     Print the open source license notice text
-    -dw '<USER|AUTH_KEY>'
-                                 Pub: GitHub PAT or Gerrit HTTP password; host is inferred from manifest URLs.
+    -id <user>                   Pub Git username (with --git_token)
+    --git_token <token>          Pub GitHub PAT or Gerrit HTTP password
+                                 Host is inferred from manifest URLs.
                                  Authentication is sent only to that repository host.
-                                 Quote the value; credentials can appear in history/process lists.
+                                 Credentials can appear in history/process lists.
     🔧 Package Manager Specific Options
     ────────────────────────────────────────────────────────────────────
     Swift, Carthage:

@@ -11,12 +11,18 @@ import re
 gitiles_credentials = ContextVar('gitiles_credentials', default=None)
 
 
-def parse_gitiles_auth(value):
-    parts = value.split('|', 1)
-    if (len(parts) != 2 or not re.fullmatch(r'[^\s\x00-\x1f\x7f]+', parts[0])
-            or not parts[1] or any(char in parts[1] for char in '\r\n\0')):
-        raise argparse.ArgumentTypeError('Expected USER|AUTH_KEY (nonempty key).')
-    return tuple(parts)
+def parse_git_id(value):
+    if not re.fullmatch(r'[^\s\x00-\x1f\x7f]+', value or ''):
+        raise argparse.ArgumentTypeError(
+            'id must be a nonempty value without spaces or control characters.')
+    return value
+
+
+def parse_git_token(value):
+    if not value or any(char in value for char in '\r\n\0'):
+        raise argparse.ArgumentTypeError(
+            'git_token must be a nonempty token or password without CR, LF, or NUL.')
+    return value
 
 
 @contextmanager

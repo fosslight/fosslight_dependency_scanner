@@ -8,7 +8,7 @@ import sys
 import argparse
 import shutil
 import fosslight_dependency.constant as const
-from fosslight_dependency._gitiles_auth import gitiles_auth, parse_gitiles_auth
+from fosslight_dependency._gitiles_auth import gitiles_auth, parse_git_id, parse_git_token
 from fosslight_dependency._help import print_version, print_help_msg
 from fosslight_dependency.run_dependency_scanner import run_dependency_scanner, _PKG_NAME
 
@@ -66,9 +66,10 @@ def main():
     parser.add_argument('--notice', action='store_true', required=False)
     parser.add_argument('-r', '--recursive', action='store_true', required=False)
     parser.add_argument('--runtime-config', nargs=1, type=str, required=False)
-    parser.add_argument('-dw', dest='gitiles_auth', type=parse_gitiles_auth,
-                        metavar='PUB_GIT_MODE',
-                        help='Pub: USER|AUTH_KEY (visible in shell history/process lists)')
+    parser.add_argument('-id', '--id', dest='git_id', type=parse_git_id, required=False,
+                        help='Pub Git username (used with --git_token)')
+    parser.add_argument('--git_token', dest='git_token', type=parse_git_token, required=False,
+                        help='Pub GitHub PAT or Gerrit HTTP password (used with -id)')
 
     args = parser.parse_args()
 
@@ -122,7 +123,11 @@ def main():
     if args.runtime_config:  # --runtime-config option
         runtime_config = ''.join(args.runtime_config)
 
-    with gitiles_auth(args.gitiles_auth):
+    if bool(args.git_id) != bool(args.git_token):
+        parser.error('-id and --git_token must be given together.')
+    gitiles_credentials = (args.git_id, args.git_token) if args.git_id else None
+
+    with gitiles_auth(gitiles_credentials):
         run_dependency_scanner(package_manager, input_dir, output_dir, pip_activate_cmd, pip_deactivate_cmd,
                                output_custom_dir, app_name, github_token, format, direct, path_to_exclude,
                                graph_path, graph_size, recursive, runtime_config=runtime_config)
