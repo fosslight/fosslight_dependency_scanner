@@ -284,7 +284,7 @@ class Pnpm(PackageManager):
             is_local_dependency = _is_local_reference(dep_info)
             dep_name, dep_reference = self._resolve_dependency(dep_name, dep_info, base_dir)
             identity = (dep_name, dep_reference)
-            if not is_local_dependency and self._is_installed(dep_info):
+            if self._is_installed(dep_info):
                 self.installed_identities.add(identity)
             known_installed = identity in self.installed_identities
             skipped_optional = (
