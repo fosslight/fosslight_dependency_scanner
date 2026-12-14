@@ -91,14 +91,22 @@ def _extract_archive(source, destination, members):
             raise tarfile.TarError('Unsupported Gitiles archive member type.')
 
 
-def _download_archive(url, destination, credentials):
+def _noop_auth(request):
+    """Prevent requests from adding credentials out of .netrc."""
+    return request
+
+
+def _download_archive(url, destination, credentials, authenticate=True):
     host, user, password = credentials
     anonymous_url = url.replace('/a/plugins/gitiles/', '/plugins/gitiles/', 1)
     log_url = urlsplit(url)._replace(query='', fragment='').geturl()
+    if not authenticate:
+        _download_gitiles_archive(anonymous_url, destination, host, _noop_auth, authenticated=False)
+        return
     try:
         with requests.Session() as probe:
             # Explicit no-op auth prevents .netrc from authenticating the public-access probe.
-            with probe.get(anonymous_url, auth=lambda request: request, stream=True,
+            with probe.get(anonymous_url, auth=_noop_auth, stream=True,
                            allow_redirects=False, timeout=(15, 30)) as response:
                 prefix = next(response.iter_content(2), b'') if response.status_code == 200 else b''
                 public_access = 'yes' if response.status_code == 200 and prefix.startswith(b'\x1f\x8b') else 'unknown'
@@ -109,10 +117,15 @@ def _download_archive(url, destination, credentials):
     except requests.RequestException:
         logger.info(f'[Git download] host={host} public_access=unknown anonymous_request=failed '
                     f'authentication=HTTP Basic url={log_url}')
+    _download_gitiles_archive(url, destination, host, (user, password), authenticated=True)
+
+
+def _download_gitiles_archive(url, destination, host, auth, authenticated):
+    log_url = urlsplit(url)._replace(query='', fragment='').geturl()
     try:
         with requests.Session() as session:
             for _ in range(6):
-                with session.get(url, auth=(user, password), stream=True,
+                with session.get(url, auth=auth, stream=True,
                                  allow_redirects=False, timeout=(15, 120)) as response:
                     if response.is_redirect:
                         target = requests.compat.urljoin(url, response.headers['Location'])
@@ -124,6 +137,8 @@ def _download_archive(url, destination, credentials):
                         log_url = parsed._replace(query='', fragment='').geturl()
                         continue
                     if response.status_code != 200:
+                        if not authenticated:
+                            raise ValueError(f'Refusing to send Git credentials to {host}.')
                         logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={log_url}')
                         raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
                     with tempfile.TemporaryFile() as output:
@@ -143,20 +158,30 @@ def _download_archive(url, destination, credentials):
                                     raise ValueError('Gitiles archive exceeds the extraction size limit.')
                                 _extract_archive(source, destination, members)
                         except tarfile.TarError:
+                            if not authenticated:
+                                raise ValueError(f'Refusing to send Git credentials to {host}.') from None
                             raise ValueError('Gitiles response is not a safe tar.gz archive (possibly a login page).') from None
-                    logger.info(f'[Git download] success host={host} authenticated_http=200 bytes={size} url={log_url}')
+                    auth_label = 'HTTP Basic' if authenticated else 'none'
+                    logger.info(f'[Git download] success host={host} authentication={auth_label} bytes={size} url={log_url}')
                     return
             raise ValueError('Too many Gitiles archive redirects.')
     except requests.RequestException:
         # Do not propagate server response text or request credentials into scanner logs.
+        if not authenticated:
+            raise ValueError(f'Refusing to send Git credentials to {host}.') from None
         raise ValueError('Gitiles HTTPS request failed; check authentication, TLS and network access.') from None
 
 
 def _github_request(session, url, credentials, stream=False):
-    user, token = credentials
-    return session.get(url, auth=(user, token), stream=stream, allow_redirects=False,
+    auth = _noop_auth if credentials is None else credentials
+    return session.get(url, auth=auth, stream=stream, allow_redirects=False,
                        headers={'Accept': 'application/vnd.github+json',
                                 'X-GitHub-Api-Version': '2022-11-28'}, timeout=(15, 120 if stream else 30))
+
+
+def _refuse_unapproved_github(status, credentials):
+    if credentials is None and status in (401, 403):
+        raise ValueError('Refusing to send Git credentials to github.com.')
 
 
 def _github_resolved_commit(repository, ref, credentials):
@@ -166,6 +191,7 @@ def _github_resolved_commit(repository, ref, credentials):
                 repository_url = f'https://api.github.com/repos/{quote(repository, safe="/")}'
                 with _github_request(session, repository_url, credentials) as response:
                     if response.status_code != 200:
+                        _refuse_unapproved_github(response.status_code, credentials)
                         raise ValueError(f'GitHub repository lookup failed (HTTP {response.status_code}).')
                     ref = response.json().get('default_branch')
                     if not isinstance(ref, str) or not ref:
@@ -173,12 +199,15 @@ def _github_resolved_commit(repository, ref, credentials):
             url = f'https://api.github.com/repos/{quote(repository, safe="/")}/commits/{quote(ref, safe="")}'
             with _github_request(session, url, credentials) as response:
                 if response.status_code != 200:
+                    _refuse_unapproved_github(response.status_code, credentials)
                     raise ValueError(f'GitHub commit lookup failed (HTTP {response.status_code}).')
                 commit = response.json().get('sha')
                 if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', commit):
                     raise ValueError('GitHub commit response has an invalid SHA.')
                 return commit.lower()
     except requests.RequestException:
+        if credentials is None:
+            raise ValueError('Refusing to send Git credentials to github.com.') from None
         raise ValueError('GitHub API request failed; check PAT permissions and network access.') from None
 
 
@@ -194,10 +223,11 @@ def _download_github_archive(repository, ref, destination, credentials):
                     response.close()
                     raise ValueError('Refusing GitHub archive redirect outside codeload.github.com.')
                 response.close()
-                response = session.get(target, auth=lambda request: request, stream=True,
+                response = session.get(target, auth=_noop_auth, stream=True,
                                        allow_redirects=False, timeout=(15, 120))
             with response:
                 if response.status_code != 200:
+                    _refuse_unapproved_github(response.status_code, credentials)
                     raise ValueError(f'GitHub archive download failed (HTTP {response.status_code}).')
                 with tempfile.TemporaryFile() as output:
                     size = 0
@@ -228,6 +258,8 @@ def _download_github_archive(repository, ref, destination, credentials):
             logger.info(f'[GitHub download] success repository={repository} ref={ref} bytes={size}')
             return root
     except requests.RequestException:
+        if credentials is None:
+            raise ValueError('Refusing to send Git credentials to github.com.') from None
         raise ValueError('GitHub archive request failed; check PAT permissions and network access.') from None
 
 
@@ -247,6 +279,16 @@ def gitiles_pub_dependencies(input_dir):
     dependencies = dict(manifest.get('dependencies') or {})
     dependencies.update(manifest.get('dev_dependencies') or {})
     dependencies.update(root_overrides)
+    manifest_git = dict(manifest.get('dependencies') or {})
+    manifest_git.update(manifest.get('dev_dependencies') or {})
+    manifest_git.update(manifest.get('dependency_overrides') or {})
+    approved_hosts = set()
+    for specification in manifest_git.values():
+        if not isinstance(specification, dict):
+            continue
+        repository = _repository(specification.get('git'))
+        if repository:
+            approved_hosts.add(repository[0])
     locked = _read_yaml(root / 'pubspec.lock').get('packages', {})
 
     with tempfile.TemporaryDirectory(prefix='fosslight_gitiles_') as directory:
@@ -272,8 +314,10 @@ def gitiles_pub_dependencies(input_dir):
                     and PurePosixPath(desc.get('path') or '.') == PurePosixPath(git.get('path') or '.')
                     and desc.get('resolved-ref')):
                 ref = str(desc['resolved-ref'])
+            trusted = host in approved_hosts
+            request_credentials = credentials if trusted else None
             if host == 'github.com':
-                ref = _github_resolved_commit(repo, ref, credentials)
+                ref = _github_resolved_commit(repo, ref, request_credentials)
             key = (host, repo, ref)
             if name in packages:
                 previous = packages[name]
@@ -290,10 +334,10 @@ def gitiles_pub_dependencies(input_dir):
                 destination.mkdir()
                 if host == 'github.com':
                     logger.info(f'Download GitHub archive: repository={repo} ref={ref}')
-                    archive_root = _download_github_archive(repo, ref, destination, credentials)
+                    archive_root = _download_github_archive(repo, ref, destination, request_credentials)
                 else:
                     logger.info(f'Download Gitiles archive: {archive_url}')
-                    _download_archive(archive_url, destination, (host, user, token))
+                    _download_archive(archive_url, destination, (host, user, token), authenticate=trusted)
                     archive_root = destination
                 archives[key] = archive_root
             archive_root = archives[key]
