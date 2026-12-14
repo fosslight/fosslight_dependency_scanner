@@ -55,7 +55,10 @@ class Pub(PackageManager):
         try:
             if context is not None:
                 self._gitiles_context = None
-                context.__exit__(None, None, None)
+                try:
+                    context.__exit__(None, None, None)
+                except OSError as error:
+                    logger.error(f'Failed to restore Pub configuration: {error}')
         finally:
             if self.cur_path and os.path.isdir(self.cur_path):
                 try:

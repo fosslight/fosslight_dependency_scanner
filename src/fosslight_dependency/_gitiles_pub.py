@@ -44,17 +44,21 @@ def _repository(git):
     parsed = urlsplit(url)
     host = (parsed.hostname or '').lower()
     if not host or parsed.password:
-        raise ValueError('Git dependency URL must have a host and must not embed a password.')
+        logger.warning('Skip Git dependency with a missing host or an embedded password.')
+        return None
     if parsed.scheme == 'https' and parsed.port not in (None, 443):
-        raise ValueError('Git dependency HTTPS URLs must use the standard port.')
+        logger.warning(f'Skip Git dependency on {host}: HTTPS port is not 443.')
+        return None
     if parsed.scheme not in ('ssh', 'https') or parsed.query or parsed.fragment:
-        raise ValueError('Git dependencies require an SSH or HTTPS repository URL.')
+        logger.warning(f'Skip Git dependency on {host}: only SSH and HTTPS repository URLs are downloaded.')
+        return None
     repo = parsed.path.strip('/')
     if host == 'github.com':
         if repo.endswith('.git'):
             repo = repo[:-4]
         if len(repo.split('/')) != 2:
-            raise ValueError('GitHub dependencies must use an owner/repository URL.')
+            logger.warning(f'Skip Git dependency on {host}: repository path is not owner/name.')
+            return None
     elif parsed.scheme == 'https':
         if repo.startswith('a/plugins/gitiles/'):
             repo = repo[len('a/plugins/gitiles/'):]
@@ -65,7 +69,8 @@ def _repository(git):
     if repo.endswith('.git'):
         repo = repo[:-4]
     if not repo or any(part in ('', '.', '..') for part in repo.split('/')):
-        raise ValueError('Invalid Gitiles repository path.')
+        logger.warning(f'Skip Git dependency on {host}: repository path is invalid.')
+        return None
     return host, repo, git
 
 
@@ -314,8 +319,8 @@ def _github_archive_is_private(repo, ref):
         raise ValueError(f'Could not check Git dependency https://github.com/{repo}.') from None
 
 
-def _git_is_private(host, repo, ref):
-    """Return whether an anonymous request can read the repository. Does not save the archive."""
+def _git_access(host, repo, ref):
+    """Return public, private, or unsupported. Does not save the archive."""
     if host == 'github.com':
         api = f'https://api.github.com/repos/{quote(repo, safe="/")}'
         try:
@@ -323,26 +328,28 @@ def _git_is_private(host, repo, ref):
                               headers={'Accept': 'application/vnd.github+json',
                                        'X-GitHub-Api-Version': '2022-11-28'}) as response:
                 if response.status_code == 200:
-                    return False
+                    return 'public'
                 if response.status_code == 404:
-                    return True
+                    return 'private'
         except requests.RequestException:
             pass
-        return _github_archive_is_private(repo, ref)
+        return 'private' if _github_archive_is_private(repo, ref) else 'public'
     url = f'https://{host}/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
     try:
         with requests.get(url, auth=_noop_auth, stream=True, allow_redirects=False, timeout=(15, 30)) as response:
+            if response.status_code == 404:
+                return 'unsupported'
             if response.status_code == 200:
                 prefix = next(response.iter_content(2), b'')
-                return not prefix.startswith(b'\x1f\x8b')
-            return True
+                return 'public' if prefix.startswith(b'\x1f\x8b') else 'private'
+            return 'private'
     except requests.RequestException:
         raise ValueError(f'Could not check Git dependency https://{host}/{repo}.') from None
 
 
 def _anonymous_git_denied(repository):
     host, repo, git = repository
-    return _git_is_private(host, repo, str(git.get('ref') or 'HEAD'))
+    return _git_access(host, repo, str(git.get('ref') or 'HEAD')) == 'private'
 
 
 def _reject_private_git_without_credentials(input_dir):
@@ -406,8 +413,12 @@ def gitiles_pub_dependencies(input_dir):
                     and PurePosixPath(desc.get('path') or '.') == PurePosixPath(git.get('path') or '.')
                     and desc.get('resolved-ref')):
                 ref = str(desc['resolved-ref'])
-            private = _git_is_private(host, repo, ref)
-            logger.info(f'[Git access] host={host} repository={repo} visibility={"private" if private else "public"}')
+            access = _git_access(host, repo, ref)
+            logger.info(f'[Git access] host={host} repository={repo} visibility={access}')
+            if access == 'unsupported':
+                logger.warning(f'Skip Git archive download for non-Gitiles host {host}.')
+                continue
+            private = access == 'private'
             if private and host not in approved_hosts:
                 raise ValueError(f'Refusing to send Git credentials to {host}.')
             request_credentials = credentials if private and host in approved_hosts else None
