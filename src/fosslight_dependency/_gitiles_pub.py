@@ -139,6 +139,7 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated):
                     if response.status_code != 200:
                         if not authenticated:
                             raise ValueError(f'Refusing to send Git credentials to {host}.')
+                        _reject_bad_credentials(response.status_code)
                         logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={log_url}')
                         raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
                     with tempfile.TemporaryFile() as output:
@@ -160,7 +161,7 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated):
                         except tarfile.TarError:
                             if not authenticated:
                                 raise ValueError(f'Refusing to send Git credentials to {host}.') from None
-                            raise ValueError('Gitiles response is not a safe tar.gz archive (possibly a login page).') from None
+                            raise ValueError('Git id or token is incorrect, or the repository may be private.') from None
                     auth_label = 'HTTP Basic' if authenticated else 'none'
                     logger.info(f'[Git download] success host={host} authentication={auth_label} bytes={size} url={log_url}')
                     return
@@ -184,6 +185,13 @@ def _refuse_unapproved_github(status, credentials):
         raise ValueError('Refusing to send Git credentials to github.com.')
 
 
+def _reject_bad_credentials(status):
+    if status == 401:
+        raise ValueError('Git id or token is incorrect.')
+    if status in (403, 404):
+        raise ValueError('Git id or token was rejected, or the repository may be private.')
+
+
 def _github_resolved_commit(repository, ref, credentials):
     try:
         with requests.Session() as session:
@@ -192,6 +200,8 @@ def _github_resolved_commit(repository, ref, credentials):
                 with _github_request(session, repository_url, credentials) as response:
                     if response.status_code != 200:
                         _refuse_unapproved_github(response.status_code, credentials)
+                        if credentials is not None:
+                            _reject_bad_credentials(response.status_code)
                         raise ValueError(f'GitHub repository lookup failed (HTTP {response.status_code}).')
                     ref = response.json().get('default_branch')
                     if not isinstance(ref, str) or not ref:
@@ -200,6 +210,8 @@ def _github_resolved_commit(repository, ref, credentials):
             with _github_request(session, url, credentials) as response:
                 if response.status_code != 200:
                     _refuse_unapproved_github(response.status_code, credentials)
+                    if credentials is not None:
+                        _reject_bad_credentials(response.status_code)
                     raise ValueError(f'GitHub commit lookup failed (HTTP {response.status_code}).')
                 commit = response.json().get('sha')
                 if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', commit):
@@ -228,6 +240,8 @@ def _download_github_archive(repository, ref, destination, credentials):
             with response:
                 if response.status_code != 200:
                     _refuse_unapproved_github(response.status_code, credentials)
+                    if credentials is not None:
+                        _reject_bad_credentials(response.status_code)
                     raise ValueError(f'GitHub archive download failed (HTTP {response.status_code}).')
                 with tempfile.TemporaryFile() as output:
                     size = 0
@@ -263,10 +277,55 @@ def _download_github_archive(repository, ref, destination, credentials):
         raise ValueError('GitHub archive request failed; check PAT permissions and network access.') from None
 
 
+def _manifest_git_repositories(root):
+    documents = (_read_yaml(root / 'pubspec.yaml'), _read_yaml(root / 'pubspec_overrides.yaml'))
+    repositories = []
+    for document in documents:
+        for key in ('dependencies', 'dev_dependencies', 'dependency_overrides'):
+            section = document.get(key) or {}
+            if not isinstance(section, dict):
+                continue
+            for specification in section.values():
+                if not isinstance(specification, dict):
+                    continue
+                repository = _repository(specification.get('git'))
+                if repository:
+                    repositories.append(repository)
+    return repositories
+
+
+def _anonymous_git_denied(repository):
+    host, repo, git = repository
+    if host == 'github.com':
+        url = f'https://api.github.com/repos/{quote(repo, safe="/")}'
+    else:
+        url = f'https://{host}/plugins/gitiles/{quote(repo, safe="/")}/+archive/HEAD.tar.gz'
+    try:
+        with requests.get(url, auth=_noop_auth, allow_redirects=False, stream=True, timeout=(15, 30)) as response:
+            if response.status_code != 200:
+                return True
+            if host == 'github.com':
+                return False
+            prefix = next(response.iter_content(2), b'')
+            return not prefix.startswith(b'\x1f\x8b')
+    except requests.RequestException:
+        raise ValueError(f'Could not check Git dependency {git["url"]}.') from None
+
+
+def _reject_private_git_without_credentials(input_dir):
+    root = Path(input_dir).resolve()
+    for repository in _manifest_git_repositories(root):
+        if _anonymous_git_denied(repository):
+            raise ValueError(
+                f'Git dependency may be private: {repository[2]["url"]}. '
+                'id and --git_token were not provided.')
+
+
 @contextmanager
 def gitiles_pub_dependencies(input_dir):
     credentials = gitiles_credentials.get()
     if credentials is None:
+        _reject_private_git_without_credentials(input_dir)
         yield {}
         return
     user, token = credentials

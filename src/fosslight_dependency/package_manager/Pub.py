@@ -21,6 +21,15 @@ from fosslight_dependency._gitiles_pub import gitiles_pub_dependencies
 logger = logging.getLogger(constant.LOGGER_NAME)
 
 
+def _flutter_command_env():
+    env = os.environ.copy()
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env['GIT_ASKPASS'] = '/bin/false'
+    env['SSH_ASKPASS'] = '/bin/false'
+    env['GCM_INTERACTIVE'] = 'never'
+    return env
+
+
 class Pub(PackageManager):
     package_manager_name = const.PUB
 
@@ -410,15 +419,16 @@ class Pub(PackageManager):
                     break
         else:
             try:
+                flutter_env = _flutter_command_env()
                 cmd = "flutter pub get"
-                success = subprocess.call(cmd, shell=True) == 0
+                success = subprocess.call(cmd, shell=True, env=flutter_env) == 0
                 if not success:
                     logger.error(f"Failed to run: {cmd}")
                     self.restore_cwd()
                     return False
 
                 cmd = "flutter pub deps --json"
-                ret_txt = subprocess.check_output(cmd, text=True, shell=True)
+                ret_txt = subprocess.check_output(cmd, text=True, shell=True, env=flutter_env)
                 if ret_txt is not None:
                     deps_l = json.loads(ret_txt)
                     self.parse_pub_deps_file(deps_l)
@@ -427,7 +437,7 @@ class Pub(PackageManager):
                     return False
 
                 cmd = "flutter pub deps --no-dev -s compact"
-                ret_no_dev = subprocess.check_output(cmd, text=True, shell=True, encoding='utf8')
+                ret_no_dev = subprocess.check_output(cmd, text=True, shell=True, encoding='utf8', env=flutter_env)
                 if ret_no_dev:
                     self.parse_no_dev_command_file(ret_no_dev)
 
