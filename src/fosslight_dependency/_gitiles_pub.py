@@ -99,24 +99,9 @@ def _noop_auth(request):
 def _download_archive(url, destination, credentials, authenticate=True):
     host, user, password = credentials
     anonymous_url = url.replace('/a/plugins/gitiles/', '/plugins/gitiles/', 1)
-    log_url = urlsplit(url)._replace(query='', fragment='').geturl()
     if not authenticate:
         _download_gitiles_archive(anonymous_url, destination, host, _noop_auth, authenticated=False)
         return
-    try:
-        with requests.Session() as probe:
-            # Explicit no-op auth prevents .netrc from authenticating the public-access probe.
-            with probe.get(anonymous_url, auth=_noop_auth, stream=True,
-                           allow_redirects=False, timeout=(15, 30)) as response:
-                prefix = next(response.iter_content(2), b'') if response.status_code == 200 else b''
-                public_access = 'yes' if response.status_code == 200 and prefix.startswith(b'\x1f\x8b') else 'unknown'
-                if response.status_code in (401, 403):
-                    public_access = 'no (authentication required by endpoint; repository visibility unverified)'
-                logger.info(f'[Git download] host={host} public_access={public_access} '
-                            f'anonymous_http={response.status_code} authentication=HTTP Basic url={log_url}')
-    except requests.RequestException:
-        logger.info(f'[Git download] host={host} public_access=unknown anonymous_request=failed '
-                    f'authentication=HTTP Basic url={log_url}')
     _download_gitiles_archive(url, destination, host, (user, password), authenticated=True)
 
 
@@ -137,10 +122,9 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated):
                         log_url = parsed._replace(query='', fragment='').geturl()
                         continue
                     if response.status_code != 200:
-                        if not authenticated:
-                            raise ValueError(f'Refusing to send Git credentials to {host}.')
-                        _reject_bad_credentials(response.status_code)
-                        logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={log_url}')
+                        if authenticated:
+                            _reject_bad_credentials(response.status_code)
+                            logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={log_url}')
                         raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
                     with tempfile.TemporaryFile() as output:
                         size = 0
@@ -160,7 +144,7 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated):
                                 _extract_archive(source, destination, members)
                         except tarfile.TarError:
                             if not authenticated:
-                                raise ValueError(f'Refusing to send Git credentials to {host}.') from None
+                                raise ValueError('Gitiles response is not a gzip archive.') from None
                             raise ValueError('Git id or token is incorrect, or the repository may be private.') from None
                     auth_label = 'HTTP Basic' if authenticated else 'none'
                     logger.info(f'[Git download] success host={host} authentication={auth_label} bytes={size} url={log_url}')
@@ -169,7 +153,7 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated):
     except requests.RequestException:
         # Do not propagate server response text or request credentials into scanner logs.
         if not authenticated:
-            raise ValueError(f'Refusing to send Git credentials to {host}.') from None
+            raise ValueError('Gitiles HTTPS request failed; check TLS and network access.') from None
         raise ValueError('Gitiles HTTPS request failed; check authentication, TLS and network access.') from None
 
 
@@ -224,10 +208,16 @@ def _github_resolved_commit(repository, ref, credentials):
 
 
 def _download_github_archive(repository, ref, destination, credentials):
-    url = f'https://api.github.com/repos/{quote(repository, safe="/")}/tarball/{quote(ref, safe="")}'
+    if credentials is None:
+        url = f'https://github.com/{quote(repository, safe="/")}/archive/{quote(ref, safe="/")}.tar.gz'
+    else:
+        url = f'https://api.github.com/repos/{quote(repository, safe="/")}/tarball/{quote(ref, safe="")}'
     try:
         with requests.Session() as session:
-            response = _github_request(session, url, credentials, stream=True)
+            if credentials is None:
+                response = session.get(url, auth=_noop_auth, stream=True, allow_redirects=False, timeout=(15, 120))
+            else:
+                response = _github_request(session, url, credentials, stream=True)
             if response.is_redirect:
                 target = requests.compat.urljoin(url, response.headers.get('Location', ''))
                 parsed = urlsplit(target)
@@ -239,7 +229,6 @@ def _download_github_archive(repository, ref, destination, credentials):
                                        allow_redirects=False, timeout=(15, 120))
             with response:
                 if response.status_code != 200:
-                    _refuse_unapproved_github(response.status_code, credentials)
                     if credentials is not None:
                         _reject_bad_credentials(response.status_code)
                     raise ValueError(f'GitHub archive download failed (HTTP {response.status_code}).')
@@ -273,7 +262,7 @@ def _download_github_archive(repository, ref, destination, credentials):
             return root
     except requests.RequestException:
         if credentials is None:
-            raise ValueError('Refusing to send Git credentials to github.com.') from None
+            raise ValueError('GitHub archive request failed; check network access.') from None
         raise ValueError('GitHub archive request failed; check PAT permissions and network access.') from None
 
 
@@ -294,22 +283,66 @@ def _manifest_git_repositories(root):
     return repositories
 
 
+def _github_redirect_is_private(url, response):
+    if not response.is_redirect:
+        return None
+    target = requests.compat.urljoin(url, response.headers.get('Location', ''))
+    parsed = urlsplit(target)
+    return not (parsed.scheme == 'https' and parsed.hostname == 'codeload.github.com')
+
+
+def _github_archive_status_is_private(status):
+    """401 and 404 hide a private repository. Other statuses still use the public archive."""
+    return status in (401, 404)
+
+
+def _github_archive_is_private(repo, ref):
+    url = f'https://github.com/{quote(repo, safe="/")}/archive/{quote(ref, safe="/")}.tar.gz'
+    try:
+        with requests.head(url, auth=_noop_auth, allow_redirects=False, timeout=(15, 30)) as response:
+            redirected = _github_redirect_is_private(url, response)
+            if redirected is not None:
+                return redirected
+            if response.status_code != 405:
+                return _github_archive_status_is_private(response.status_code)
+        with requests.get(url, auth=_noop_auth, stream=True, allow_redirects=False, timeout=(15, 30)) as response:
+            redirected = _github_redirect_is_private(url, response)
+            if redirected is not None:
+                return redirected
+            return _github_archive_status_is_private(response.status_code)
+    except requests.RequestException:
+        raise ValueError(f'Could not check Git dependency https://github.com/{repo}.') from None
+
+
+def _git_is_private(host, repo, ref):
+    """Return whether an anonymous request can read the repository. Does not save the archive."""
+    if host == 'github.com':
+        api = f'https://api.github.com/repos/{quote(repo, safe="/")}'
+        try:
+            with requests.get(api, auth=_noop_auth, timeout=(15, 30),
+                              headers={'Accept': 'application/vnd.github+json',
+                                       'X-GitHub-Api-Version': '2022-11-28'}) as response:
+                if response.status_code == 200:
+                    return False
+                if response.status_code == 404:
+                    return True
+        except requests.RequestException:
+            pass
+        return _github_archive_is_private(repo, ref)
+    url = f'https://{host}/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
+    try:
+        with requests.get(url, auth=_noop_auth, stream=True, allow_redirects=False, timeout=(15, 30)) as response:
+            if response.status_code == 200:
+                prefix = next(response.iter_content(2), b'')
+                return not prefix.startswith(b'\x1f\x8b')
+            return True
+    except requests.RequestException:
+        raise ValueError(f'Could not check Git dependency https://{host}/{repo}.') from None
+
+
 def _anonymous_git_denied(repository):
     host, repo, git = repository
-    if host == 'github.com':
-        url = f'https://api.github.com/repos/{quote(repo, safe="/")}'
-    else:
-        url = f'https://{host}/plugins/gitiles/{quote(repo, safe="/")}/+archive/HEAD.tar.gz'
-    try:
-        with requests.get(url, auth=_noop_auth, allow_redirects=False, stream=True, timeout=(15, 30)) as response:
-            if response.status_code != 200:
-                return True
-            if host == 'github.com':
-                return False
-            prefix = next(response.iter_content(2), b'')
-            return not prefix.startswith(b'\x1f\x8b')
-    except requests.RequestException:
-        raise ValueError(f'Could not check Git dependency {git["url"]}.') from None
+    return _git_is_private(host, repo, str(git.get('ref') or 'HEAD'))
 
 
 def _reject_private_git_without_credentials(input_dir):
@@ -373,9 +406,12 @@ def gitiles_pub_dependencies(input_dir):
                     and PurePosixPath(desc.get('path') or '.') == PurePosixPath(git.get('path') or '.')
                     and desc.get('resolved-ref')):
                 ref = str(desc['resolved-ref'])
-            trusted = host in approved_hosts
-            request_credentials = credentials if trusted else None
-            if host == 'github.com':
+            private = _git_is_private(host, repo, ref)
+            logger.info(f'[Git access] host={host} repository={repo} visibility={"private" if private else "public"}')
+            if private and host not in approved_hosts:
+                raise ValueError(f'Refusing to send Git credentials to {host}.')
+            request_credentials = credentials if private and host in approved_hosts else None
+            if host == 'github.com' and request_credentials is not None:
                 ref = _github_resolved_commit(repo, ref, request_credentials)
             key = (host, repo, ref)
             if name in packages:
@@ -395,8 +431,11 @@ def gitiles_pub_dependencies(input_dir):
                     logger.info(f'Download GitHub archive: repository={repo} ref={ref}')
                     archive_root = _download_github_archive(repo, ref, destination, request_credentials)
                 else:
-                    logger.info(f'Download Gitiles archive: {archive_url}')
-                    _download_archive(archive_url, destination, (host, user, token), authenticate=trusted)
+                    download_url = archive_url if request_credentials is not None else archive_url.replace(
+                        '/a/plugins/gitiles/', '/plugins/gitiles/', 1)
+                    logger.info(f'Download Gitiles archive: {download_url}')
+                    _download_archive(archive_url, destination, (host, user, token),
+                                      authenticate=request_credentials is not None)
                     archive_root = destination
                 archives[key] = archive_root
             archive_root = archives[key]
