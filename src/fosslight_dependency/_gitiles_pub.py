@@ -110,7 +110,28 @@ def _download_archive(url, destination, credentials, authenticate=True):
     _download_gitiles_archive(url, destination, host, (user, password), authenticated=True)
 
 
-def _download_gitiles_archive(url, destination, host, auth, authenticated):
+def _write_gitiles_archive(chunks, destination, first):
+    with tempfile.TemporaryFile() as output:
+        output.write(first)
+        size = len(first)
+        for chunk in chunks:
+            size += len(chunk)
+            if size > MAX_ARCHIVE_SIZE:
+                raise ValueError('Gitiles archive exceeds the download size limit.')
+            output.write(chunk)
+        output.seek(0)
+        with tarfile.open(fileobj=output, mode='r:gz') as source:
+            members = source.getmembers()
+            if any(member.size < 0 for member in members):
+                raise tarfile.TarError('Invalid Gitiles archive member size.')
+            if sum(member.size for member in members) > MAX_ARCHIVE_SIZE:
+                raise ValueError('Gitiles archive exceeds the extraction size limit.')
+            _extract_archive(source, destination, members)
+    return size
+
+
+def _download_gitiles_archive(url, destination, host, auth, authenticated, classify=False):
+    """Download a Gitiles archive. With classify, a public gzip body is saved from that same response."""
     log_url = urlsplit(url)._replace(query='', fragment='').geturl()
     try:
         with requests.Session() as session:
@@ -126,34 +147,28 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated):
                         url = target
                         log_url = parsed._replace(query='', fragment='').geturl()
                         continue
+                    if response.status_code == 404 and classify:
+                        return 'unsupported'
                     if response.status_code != 200:
+                        if classify:
+                            return 'private'
                         if authenticated:
                             _reject_bad_credentials(response.status_code)
                             logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={log_url}')
                         raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
-                    with tempfile.TemporaryFile() as output:
-                        size = 0
-                        for chunk in response.iter_content(65536):
-                            size += len(chunk)
-                            if size > MAX_ARCHIVE_SIZE:
-                                raise ValueError('Gitiles archive exceeds the download size limit.')
-                            output.write(chunk)
-                        output.seek(0)
-                        try:
-                            with tarfile.open(fileobj=output, mode='r:gz') as source:
-                                members = source.getmembers()
-                                if any(member.size < 0 for member in members):
-                                    raise tarfile.TarError('Invalid Gitiles archive member size.')
-                                if sum(member.size for member in members) > MAX_ARCHIVE_SIZE:
-                                    raise ValueError('Gitiles archive exceeds the extraction size limit.')
-                                _extract_archive(source, destination, members)
-                        except tarfile.TarError:
-                            if not authenticated:
-                                raise ValueError('Gitiles response is not a gzip archive.') from None
-                            raise ValueError('Git id or token is incorrect, or the repository may be private.') from None
+                    chunks = response.iter_content(65536)
+                    first = next(chunks, b'')
+                    if classify and not first.startswith(b'\x1f\x8b'):
+                        return 'private'
+                    try:
+                        size = _write_gitiles_archive(chunks, destination, first)
+                    except tarfile.TarError:
+                        if not authenticated:
+                            raise ValueError('Gitiles response is not a gzip archive.') from None
+                        raise ValueError('Git id or token is incorrect, or the repository may be private.') from None
                     auth_label = 'HTTP Basic' if authenticated else 'none'
                     logger.info(f'[Git download] success host={host} authentication={auth_label} bytes={size} url={log_url}')
-                    return
+                    return 'public' if classify else None
             raise ValueError('Too many Gitiles archive redirects.')
     except requests.RequestException:
         # Do not propagate server response text or request credentials into scanner logs.
@@ -413,43 +428,56 @@ def gitiles_pub_dependencies(input_dir):
                     and PurePosixPath(desc.get('path') or '.') == PurePosixPath(git.get('path') or '.')
                     and desc.get('resolved-ref')):
                 ref = str(desc['resolved-ref'])
-            access = _git_access(host, repo, ref)
-            logger.info(f'[Git access] host={host} repository={repo} visibility={access}')
-            if access == 'unsupported':
-                logger.warning(f'Skip Git archive download for non-Gitiles host {host}.')
-                continue
-            private = access == 'private'
-            if private and host not in approved_hosts:
-                raise ValueError(f'Refusing to send Git credentials to {host}.')
-            request_credentials = credentials if private and host in approved_hosts else None
-            if host == 'github.com' and request_credentials is not None:
-                ref = _github_resolved_commit(repo, ref, request_credentials)
-            key = (host, repo, ref)
-            if name in packages:
-                previous = packages[name]
-                if (previous['host'] != host or previous['repository'] != repo or previous['ref'] != ref
-                        or previous['subpath'] != str(PurePosixPath(git.get('path') or '.'))):
-                    raise ValueError(f'Conflicting Gitiles references for package: {name}; use dependency_overrides.')
-                continue
+            subpath_key = str(PurePosixPath(git.get('path') or '.'))
             if host == 'github.com':
+                access = _git_access(host, repo, ref)
+                logger.info(f'[Git access] host={host} repository={repo} visibility={access}')
+                if access == 'private' and host not in approved_hosts:
+                    raise ValueError(f'Refusing to send Git credentials to {host}.')
+                request_credentials = credentials if access == 'private' and host in approved_hosts else None
+                if request_credentials is not None:
+                    ref = _github_resolved_commit(repo, ref, request_credentials)
+                key = (host, repo, ref)
+                if name in packages:
+                    previous = packages[name]
+                    if (previous['host'] != host or previous['repository'] != repo or previous['ref'] != ref
+                            or previous['subpath'] != subpath_key):
+                        raise ValueError(f'Conflicting Gitiles references for package: {name}; use dependency_overrides.')
+                    continue
                 archive_url = f'https://github.com/{quote(repo, safe="/")}/archive/{ref}.tar.gz'
-            else:
-                archive_url = f'https://{host}/a/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
-            if key not in archives:
-                destination = temporary / str(len(archives))
-                destination.mkdir()
-                if host == 'github.com':
+                if key not in archives:
+                    destination = temporary / str(len(archives))
+                    destination.mkdir()
                     logger.info(f'Download GitHub archive: repository={repo} ref={ref}')
-                    archive_root = _download_github_archive(repo, ref, destination, request_credentials)
-                else:
-                    download_url = archive_url if request_credentials is not None else archive_url.replace(
-                        '/a/plugins/gitiles/', '/plugins/gitiles/', 1)
-                    logger.info(f'Download Gitiles archive: {download_url}')
-                    _download_archive(archive_url, destination, (host, user, token),
-                                      authenticate=request_credentials is not None)
-                    archive_root = destination
-                archives[key] = archive_root
-            archive_root = archives[key]
+                    archives[key] = _download_github_archive(repo, ref, destination, request_credentials)
+                archive_root = archives[key]
+            else:
+                key = (host, repo, ref)
+                if name in packages:
+                    previous = packages[name]
+                    if (previous['host'] != host or previous['repository'] != repo or previous['ref'] != ref
+                            or previous['subpath'] != subpath_key):
+                        raise ValueError(f'Conflicting Gitiles references for package: {name}; use dependency_overrides.')
+                    continue
+                archive_url = f'https://{host}/a/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
+                if key not in archives:
+                    destination = temporary / str(len(archives))
+                    destination.mkdir()
+                    anonymous_url = archive_url.replace('/a/plugins/gitiles/', '/plugins/gitiles/', 1)
+                    access = _download_gitiles_archive(
+                        anonymous_url, destination, host, _noop_auth, authenticated=False, classify=True)
+                    logger.info(f'[Git access] host={host} repository={repo} visibility={access}')
+                    if access == 'unsupported':
+                        logger.warning(f'Skip Git archive download for non-Gitiles host {host}.')
+                        destination.rmdir()
+                        continue
+                    if access == 'private':
+                        if host not in approved_hosts:
+                            raise ValueError(f'Refusing to send Git credentials to {host}.')
+                        logger.info(f'Download Gitiles archive: {archive_url}')
+                        _download_archive(archive_url, destination, (host, user, token), authenticate=True)
+                    archives[key] = destination
+                archive_root = archives[key]
             subpath = PurePosixPath(str(git.get('path') or '.'))
             if subpath.is_absolute() or '..' in subpath.parts:
                 raise ValueError('Gitiles package path must remain inside the archive.')
