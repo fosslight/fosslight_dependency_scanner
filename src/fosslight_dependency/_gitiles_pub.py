@@ -154,7 +154,9 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated, class
                             return 'private'
                         if authenticated:
                             _reject_bad_credentials(response.status_code)
-                            logger.error(f'[Git download] failed host={host} authenticated_http={response.status_code} url={log_url}')
+                            logger.error(
+                                f'[Git download] failed host={host} '
+                                f'authenticated_http={response.status_code} url={log_url}')
                         raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
                     chunks = response.iter_content(65536)
                     first = next(chunks, b'')
