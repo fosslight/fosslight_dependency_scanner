@@ -74,21 +74,6 @@ def _identity_from_lock_key(package_key):
     return package_name, version
 
 
-def _relation_comment(comment, is_direct, skipped_optional):
-    parts = [part.strip() for part in (comment or '').split(' / ') if part.strip()]
-    if is_direct:
-        if 'transitive' in parts:
-            parts = ['direct' if part == 'transitive' else part for part in parts]
-        elif 'direct' not in parts:
-            parts.append('direct')
-    if skipped_optional:
-        if optional_not_installed not in parts:
-            parts.append(optional_not_installed)
-    else:
-        parts = [part for part in parts if part != optional_not_installed]
-    return ' / '.join(parts)
-
-
 class Pnpm(PackageManager):
     package_manager_name = const.PNPM
 
@@ -106,6 +91,7 @@ class Pnpm(PackageManager):
         self.license_by_identity = {}
         self.optional_identities = set()
         self.installed_identities = set()
+        self.uninstalled_candidates = set()
         self.flag_tmp_node_modules = False
 
     def _resolve_dependency(self, dep_name, dep_info, base_dir):
@@ -235,6 +221,16 @@ class Pnpm(PackageManager):
         package_path = dep_info.get('path')
         return bool(package_path and os.path.isdir(package_path))
 
+    def _mark_uninstalled_packages(self):
+        """Exclude packages that stayed uninstalled and append Not Installed."""
+        for identity in self.uninstalled_candidates - self.installed_identities:
+            dep_item = self.dep_item_by_identity.get(identity)
+            if not dep_item:
+                continue
+            for oss_item in dep_item.oss_items:
+                oss_item.comment = optional_not_installed
+                oss_item.exclude = True
+
     def run_plugin(self):
         ret = True
 
@@ -292,23 +288,25 @@ class Pnpm(PackageManager):
                 and not known_installed
                 and (parent_skipped_optional or identity in self.optional_identities)
             )
+            if skipped_optional:
+                self.uninstalled_candidates.add(identity)
             if is_local_dependency or dependency_alias not in self.project_name_list:
 
                 dep_item = self.dep_item_by_identity.get(identity)
                 is_direct = dependency_alias in self.direct_dep_list or dep_name in self.direct_dep_list
                 if dep_item:
-                    already_marked = any(
-                        optional_not_installed in (existing_oss.comment or '')
-                        for existing_oss in dep_item.oss_items
-                    )
-                    show_uninstalled = (not known_installed) and (skipped_optional or already_marked)
-                    if is_direct or show_uninstalled or already_marked:
+                    if is_direct:
                         for existing_oss in dep_item.oss_items:
-                            rebuilt = _relation_comment(existing_oss.comment, is_direct, show_uninstalled)
-                            if rebuilt != (existing_oss.comment or ''):
-                                existing_oss.comment = ''
-                                existing_oss.comment = rebuilt
-                            existing_oss.exclude = show_uninstalled
+                            comment_parts = [part.strip() for part in (existing_oss.comment or '').split(' / ')]
+                            if 'transitive' in comment_parts:
+                                comment_parts = [
+                                    'direct' if part == 'transitive' else part
+                                    for part in comment_parts
+                                ]
+                            elif 'direct' not in comment_parts:
+                                comment_parts.append('direct')
+                            existing_oss.comment = ''
+                            existing_oss.comment = ' / '.join(filter(None, comment_parts))
                 else:
                     self.pkg_list.setdefault(dep_name, []).append(dep_reference)
                     dep_item = DependencyItem()
@@ -350,9 +348,6 @@ class Pnpm(PackageManager):
                         oss_item.comment = 'direct'
                     else:
                         oss_item.comment = 'transitive'
-                    if skipped_optional:
-                        oss_item.comment = optional_not_installed
-                        oss_item.exclude = True
 
                     dep_item.oss_items.append(oss_item)
                     dep_item_list.append(dep_item)
@@ -390,6 +385,7 @@ class Pnpm(PackageManager):
                         items['dependencies'], purl_dict, items.get('path') or self.input_dir)
                     self.dep_items.extend(dep_item_list_inner)
                     purl_dict.update(purl_dict_inner)
+            self._mark_uninstalled_packages()
             if self.direct_dep:
                 self.dep_items = change_dependson_to_purl(purl_dict, self.dep_items)
         else:
