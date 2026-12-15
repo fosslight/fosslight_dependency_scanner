@@ -8,6 +8,7 @@ import logging
 import subprocess
 import json
 import shutil
+import yaml
 import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
 from fosslight_dependency._package_manager import PackageManager
@@ -17,6 +18,7 @@ from fosslight_util.oss_item import OssItem
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 node_modules = 'node_modules'
+optional_not_installed = 'Not Installed'
 
 
 def _read_local_package_info(package_path):
@@ -41,6 +43,37 @@ def _is_local_reference(dep_info):
     return (dep_info.get('version') or '').startswith(('file:', 'link:'))
 
 
+def _identity_from_lock_key(package_key):
+    """Return (name, version) from a pnpm-lock.yaml packages/snapshots key."""
+    if not isinstance(package_key, str):
+        return None
+    package_key = package_key.strip().strip("'\"")
+    if not package_key:
+        return None
+    body = package_key[1:] if package_key.startswith('/') else package_key
+    body = body.split('(', 1)[0]
+    try:
+        if body.startswith('@'):
+            scope, rest = body.split('/', 1)
+            if '/' in rest:
+                name, version = rest.split('/', 1)
+            else:
+                name, version = rest.split('@', 1)
+            package_name = f'{scope}/{name}'
+        elif '/' in body.split('@', 1)[0]:
+            package_name, version = body.split('/', 1)
+        else:
+            package_name, version = body.split('@', 1)
+    except ValueError:
+        return None
+    version = version.split('_', 1)[0]
+    package_name = package_name.strip()
+    version = version.strip()
+    if not package_name or not version:
+        return None
+    return package_name, version
+
+
 class Pnpm(PackageManager):
     package_manager_name = const.PNPM
 
@@ -56,6 +89,9 @@ class Pnpm(PackageManager):
         self.pkg_list = {}
         self.dep_item_by_identity = {}
         self.license_by_identity = {}
+        self.optional_identities = set()
+        self.installed_identities = set()
+        self.uninstalled_candidates = set()
         self.flag_tmp_node_modules = False
 
     def _resolve_dependency(self, dep_name, dep_info, base_dir):
@@ -143,6 +179,58 @@ class Pnpm(PackageManager):
             license_by_identity.pop(identity, None)
         return license_by_identity
 
+    def _find_lockfile(self):
+        lock_name = const.SUPPORT_PACKAGE.get(const.PNPM)
+        current = os.path.abspath(self.input_dir or os.getcwd())
+        while True:
+            candidate = os.path.join(current, lock_name)
+            if os.path.isfile(candidate):
+                return candidate
+            parent = os.path.dirname(current)
+            if parent == current:
+                return ''
+            current = parent
+
+    def _load_optional_identities(self):
+        """Collect optional package identities from pnpm-lock.yaml."""
+        self.optional_identities = set()
+        lock_path = self._find_lockfile()
+        if not lock_path:
+            logger.warning('pnpm-lock.yaml was not found. Continue without optional package marks.')
+            return
+        try:
+            with open(lock_path, encoding='utf8') as lock_file:
+                lock_data = yaml.safe_load(lock_file)
+        except Exception as e:
+            logger.warning(f'Failed to read optional dependencies from {lock_path}: {e}')
+            return
+        if not isinstance(lock_data, dict):
+            return
+        for section in ('packages', 'snapshots'):
+            entries = lock_data.get(section)
+            if not isinstance(entries, dict):
+                continue
+            for package_key, meta in entries.items():
+                if not isinstance(meta, dict) or meta.get('optional') is not True:
+                    continue
+                identity = _identity_from_lock_key(package_key)
+                if identity:
+                    self.optional_identities.add(identity)
+
+    def _is_installed(self, dep_info):
+        package_path = dep_info.get('path')
+        return bool(package_path and os.path.isdir(package_path))
+
+    def _mark_uninstalled_packages(self):
+        """Exclude packages that stayed uninstalled and append Not Installed."""
+        for identity in self.uninstalled_candidates - self.installed_identities:
+            dep_item = self.dep_item_by_identity.get(identity)
+            if not dep_item:
+                continue
+            for oss_item in dep_item.oss_items:
+                oss_item.comment = optional_not_installed
+                oss_item.exclude = True
+
     def run_plugin(self):
         ret = True
 
@@ -184,19 +272,30 @@ class Pnpm(PackageManager):
             logger.warning(f'Fail to print direct/transitive dependency: {e}')
             self.direct_dep = False
 
-    def extract_dependencies(self, dependencies, purl_dict, base_dir=None):
+    def extract_dependencies(self, dependencies, purl_dict, base_dir=None, parent_skipped_optional=False):
         base_dir = base_dir or self.input_dir
         dep_item_list = []
         for dep_name, dep_info in dependencies.items():
             dependency_alias = dep_name
             is_local_dependency = _is_local_reference(dep_info)
             dep_name, dep_reference = self._resolve_dependency(dep_name, dep_info, base_dir)
+            identity = (dep_name, dep_reference)
+            if self._is_installed(dep_info):
+                self.installed_identities.add(identity)
+            known_installed = identity in self.installed_identities
+            skipped_optional = (
+                not is_local_dependency
+                and not known_installed
+                and (parent_skipped_optional or identity in self.optional_identities)
+            )
+            if skipped_optional:
+                self.uninstalled_candidates.add(identity)
             if is_local_dependency or dependency_alias not in self.project_name_list:
 
-                identity = (dep_name, dep_reference)
                 dep_item = self.dep_item_by_identity.get(identity)
+                is_direct = dependency_alias in self.direct_dep_list or dep_name in self.direct_dep_list
                 if dep_item:
-                    if dependency_alias in self.direct_dep_list or dep_name in self.direct_dep_list:
+                    if is_direct:
                         for existing_oss in dep_item.oss_items:
                             comment_parts = [part.strip() for part in (existing_oss.comment or '').split(' / ')]
                             if 'transitive' in comment_parts:
@@ -245,7 +344,7 @@ class Pnpm(PackageManager):
                     dep_item.purl = Npm._get_npm_purl(dep_name, oss_item.version) if oss_item.version else ''
                     purl_dict[f'{dep_name}({oss_item.version})'] = dep_item.purl
 
-                    if dependency_alias in self.direct_dep_list or dep_name in self.direct_dep_list:
+                    if is_direct:
                         oss_item.comment = 'direct'
                     else:
                         oss_item.comment = 'transitive'
@@ -265,13 +364,15 @@ class Pnpm(PackageManager):
 
             if 'dependencies' in dep_info:
                 dep_item_list_inner, purl_dict_inner = self.extract_dependencies(
-                    dep_info['dependencies'], purl_dict, dep_info.get('path') or base_dir)
+                    dep_info['dependencies'], purl_dict, dep_info.get('path') or base_dir,
+                    parent_skipped_optional=skipped_optional)
                 dep_item_list.extend(dep_item_list_inner)
                 purl_dict.update(purl_dict_inner)
 
         return dep_item_list, purl_dict
 
     def parse_oss_information_for_pnpm(self):
+        self._load_optional_identities()
         self.license_by_identity = self._get_pnpm_license_map()
         project_cmd = 'pnpm ls --json -r --depth Infinity -P --long'
         ret_txt = subprocess.check_output(project_cmd, text=True, shell=True)
@@ -284,6 +385,7 @@ class Pnpm(PackageManager):
                         items['dependencies'], purl_dict, items.get('path') or self.input_dir)
                     self.dep_items.extend(dep_item_list_inner)
                     purl_dict.update(purl_dict_inner)
+            self._mark_uninstalled_packages()
             if self.direct_dep:
                 self.dep_items = change_dependson_to_purl(purl_dict, self.dep_items)
         else:
