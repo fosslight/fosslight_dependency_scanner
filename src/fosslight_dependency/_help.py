@@ -50,16 +50,15 @@ _HELP_MESSAGE_DEPENDENCY = f"""
     --direct <True|False>        Print direct/transitive dependency type
                                  Choose True or False (default: True)
     --notice                     Print the open source license notice text
-    -id <user>                   Pub Git username (with --git_token)
-    --git_token <token>          Pub GitHub PAT or Gerrit HTTP password
+    -id <user>                   Pub Git username (optional with a token)
+                                 Default: oauth2 when only a token is given
+    -t, --token, --git_token     GitHub PAT or Gerrit HTTP password
+                                 Used for Pub Git auth and Swift/Carthage license lookup.
                                  Host is inferred from manifest URLs.
                                  Authentication is sent only to that repository host.
                                  Credentials can appear in history/process lists.
     🔧 Package Manager Specific Options
     ────────────────────────────────────────────────────────────────────
-    Swift, Carthage:
-      -t <token>                 GitHub personal access token
-
     Pypi:
       -a <cmd>                   Virtual environment activate command
                                  (ex: 'conda activate myenv')

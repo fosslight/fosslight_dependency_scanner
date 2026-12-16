@@ -4,7 +4,7 @@
 
 from contextlib import contextmanager
 import logging
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tarfile
@@ -18,6 +18,16 @@ from fosslight_dependency._gitiles_auth import gitiles_credentials
 
 logger = logging.getLogger(LOGGER_NAME)
 MAX_ARCHIVE_SIZE = 512 * 1024 * 1024
+_WINDOWS_RESERVED_NAMES = frozenset({
+    'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
+    *(f'COM{number}' for number in range(1, 10)),
+    *(f'LPT{number}' for number in range(1, 10)),
+})
+
+
+def _windows_reserved_name(part):
+    stem = part.split('.', 1)[0].rstrip(' ')
+    return stem.upper() in _WINDOWS_RESERVED_NAMES
 
 
 def _read_yaml(path):
@@ -83,7 +93,7 @@ def _extract_archive(source, destination, members):
     for member in members:
         path = PurePosixPath(member.name)
         if (path.is_absolute() or '..' in path.parts or '\\' in member.name or ':' in member.name
-                or any(part.endswith(('.', ' ')) or PureWindowsPath(part).is_reserved() for part in path.parts)):
+                or any(part.endswith(('.', ' ')) or _windows_reserved_name(part) for part in path.parts)):
             raise tarfile.TarError('Unsafe Gitiles archive path.')
         target = destination.joinpath(*path.parts)
         if member.isdir():
@@ -398,6 +408,9 @@ def gitiles_pub_dependencies(input_dir):
     manifest_git = dict(manifest.get('dependencies') or {})
     manifest_git.update(manifest.get('dev_dependencies') or {})
     manifest_git.update(manifest.get('dependency_overrides') or {})
+    override_specs = overrides_doc.get('dependency_overrides')
+    if isinstance(override_specs, dict):
+        manifest_git.update(override_specs)
     approved_hosts = set()
     for specification in manifest_git.values():
         if not isinstance(specification, dict):

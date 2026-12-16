@@ -8,7 +8,7 @@ import sys
 import argparse
 import shutil
 import fosslight_dependency.constant as const
-from fosslight_dependency._gitiles_auth import gitiles_auth, parse_git_id, parse_git_token
+from fosslight_dependency._gitiles_auth import parse_git_id, parse_git_token
 from fosslight_dependency._help import print_version, print_help_msg
 from fosslight_dependency.run_dependency_scanner import run_dependency_scanner, _PKG_NAME
 
@@ -58,7 +58,8 @@ def main():
     parser.add_argument('-d', '--deactivate', nargs=1, type=str, default='', required=False)
     parser.add_argument('-c', '--customized', nargs=1, type=str, required=False)
     parser.add_argument('-n', '--appname', nargs=1, type=str, required=False)
-    parser.add_argument('-t', '--token', nargs=1, type=str, required=False)
+    parser.add_argument('-t', '--token', '--git_token', dest='token', type=parse_git_token, required=False,
+                        help='GitHub PAT or Gerrit HTTP password')
     parser.add_argument('-f', '--format', nargs="*", type=str, required=False)
     parser.add_argument('--graph-path', nargs=1, type=str, required=False)
     parser.add_argument('--graph-size', nargs=2, type=int, metavar=("WIDTH", "HEIGHT"), required=False)
@@ -67,9 +68,7 @@ def main():
     parser.add_argument('-r', '--recursive', action='store_true', required=False)
     parser.add_argument('--runtime-config', nargs=1, type=str, required=False)
     parser.add_argument('-id', '--id', dest='git_id', type=parse_git_id, required=False,
-                        help='Pub Git username (used with --git_token)')
-    parser.add_argument('--git_token', dest='git_token', type=parse_git_token, required=False,
-                        help='Pub GitHub PAT or Gerrit HTTP password (used with -id)')
+                        help='Pub Git username (default: oauth2 when only a token is given)')
 
     args = parser.parse_args()
 
@@ -95,8 +94,8 @@ def main():
         output_custom_dir = ''.join(args.customized)
     if args.appname:  # -n option
         app_name = ''.join(args.appname)
-    if args.token:  # -t option
-        github_token = ''.join(args.token)
+    if args.token:  # -t, --token, or --git_token
+        github_token = args.token
     if args.format:  # -f option
         format = list(args.format)
     if args.graph_path:
@@ -123,14 +122,13 @@ def main():
     if args.runtime_config:  # --runtime-config option
         runtime_config = ''.join(args.runtime_config)
 
-    if bool(args.git_id) != bool(args.git_token):
-        parser.error('-id and --git_token must be given together.')
-    gitiles_credentials = (args.git_id, args.git_token) if args.git_id else None
+    if args.git_id and not github_token:
+        parser.error('-id requires -t, --token, or --git_token.')
 
-    with gitiles_auth(gitiles_credentials):
-        run_dependency_scanner(package_manager, input_dir, output_dir, pip_activate_cmd, pip_deactivate_cmd,
-                               output_custom_dir, app_name, github_token, format, direct, path_to_exclude,
-                               graph_path, graph_size, recursive, runtime_config=runtime_config)
+    run_dependency_scanner(package_manager, input_dir, output_dir, pip_activate_cmd, pip_deactivate_cmd,
+                           output_custom_dir, app_name, github_token, format, direct, path_to_exclude,
+                           graph_path, graph_size, recursive, runtime_config=runtime_config,
+                           git_id=args.git_id or '', git_token=github_token)
 
 
 if __name__ == '__main__':

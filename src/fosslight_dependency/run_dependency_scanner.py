@@ -282,6 +282,9 @@ def run_dependency_scanner(package_manager='', input_dir='', output_dir_file='',
                            github_token='', formats=None, direct=True, path_to_exclude=None, graph_path='',
                            graph_size=(600, 600), recursive=False, all_exclude_mode=(), runtime_config='',
                            git_id='', git_token=''):
+    token = git_token or github_token
+    git_token = token
+    github_token = token
     if git_token and not git_id:
         git_id = 'oauth2'
     if not git_token:
