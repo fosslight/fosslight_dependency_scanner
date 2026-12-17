@@ -111,6 +111,57 @@ def _noop_auth(request):
     return request
 
 
+_gitiles_host_cache = {}
+
+
+def _gitiles_redirect_target(url, host, response):
+    if not response.is_redirect:
+        return None
+    target = requests.compat.urljoin(url, response.headers['Location'])
+    parsed = urlsplit(target)
+    if (parsed.scheme != 'https' or parsed.hostname != host.lower()
+            or parsed.port not in (None, 443) or parsed.username or parsed.password):
+        raise ValueError('Refusing Gitiles redirect outside the authenticated HTTPS host.')
+    return target
+
+
+def _gitiles_status(request, url, host, timeout):
+    for _ in range(6):
+        with request(url, auth=_noop_auth, stream=True, allow_redirects=False, timeout=timeout) as response:
+            target = _gitiles_redirect_target(url, host, response)
+            if target:
+                url = target
+                continue
+            return response.status_code
+    raise ValueError('Too many Gitiles archive redirects.')
+
+
+def _host_has_gitiles(request, host):
+    cached = _gitiles_host_cache.get(host)
+    if cached is not None:
+        return cached
+    status = _gitiles_status(request, f'https://{host}/plugins/gitiles/', host, (15, 30))
+    if status == 404:
+        present = False
+    elif status in (200, 401, 403):
+        present = True
+    else:
+        raise ValueError(f'Could not check Git dependency https://{host}.')
+    _gitiles_host_cache[host] = present
+    return present
+
+
+def _anonymous_gitiles_access(status, host, request, prefix=b''):
+    """Classify an anonymous Gitiles response. 401, 403, and a Gitiles 404 are private."""
+    if status == 200:
+        return 'public' if prefix.startswith(b'\x1f\x8b') else 'private'
+    if status in (401, 403):
+        return 'private'
+    if status == 404:
+        return 'private' if _host_has_gitiles(request, host) else 'unsupported'
+    raise ValueError(f'Could not check Git dependency https://{host}.')
+
+
 def _download_archive(url, destination, credentials, authenticate=True):
     host, user, password = credentials
     anonymous_url = url.replace('/a/plugins/gitiles/', '/plugins/gitiles/', 1)
@@ -146,41 +197,43 @@ def _download_gitiles_archive(url, destination, host, auth, authenticated, class
     try:
         with requests.Session() as session:
             for _ in range(6):
+                probe_404 = False
                 with session.get(url, auth=auth, stream=True,
                                  allow_redirects=False, timeout=(15, 120)) as response:
                     if response.is_redirect:
-                        target = requests.compat.urljoin(url, response.headers['Location'])
-                        parsed = urlsplit(target)
-                        if (parsed.scheme != 'https' or parsed.hostname != host.lower()
-                                or parsed.port not in (None, 443) or parsed.username or parsed.password):
-                            raise ValueError('Refusing Gitiles redirect outside the authenticated HTTPS host.')
+                        target = _gitiles_redirect_target(url, host, response)
                         url = target
-                        log_url = parsed._replace(query='', fragment='').geturl()
+                        log_url = urlsplit(target)._replace(query='', fragment='').geturl()
                         continue
-                    if response.status_code == 404 and classify:
-                        return 'unsupported'
-                    if response.status_code != 200:
-                        if classify:
-                            return 'private'
+                    if classify and response.status_code == 404:
+                        probe_404 = True
+                    elif classify and response.status_code != 200:
+                        return _anonymous_gitiles_access(response.status_code, host, session.get)
+                    elif response.status_code != 200:
                         if authenticated:
                             _reject_bad_credentials(response.status_code)
                             logger.error(
                                 f'[Git download] failed host={host} '
                                 f'authenticated_http={response.status_code} url={log_url}')
                         raise ValueError(f'Gitiles archive download failed (HTTP {response.status_code}).')
-                    chunks = response.iter_content(65536)
-                    first = next(chunks, b'')
-                    if classify and not first.startswith(b'\x1f\x8b'):
-                        return 'private'
-                    try:
-                        size = _write_gitiles_archive(chunks, destination, first)
-                    except tarfile.TarError:
-                        if not authenticated:
-                            raise ValueError('Gitiles response is not a gzip archive.') from None
-                        raise ValueError('Git id or token is incorrect, or the repository may be private.') from None
-                    auth_label = 'HTTP Basic' if authenticated else 'none'
-                    logger.info(f'[Git download] success host={host} authentication={auth_label} bytes={size} url={log_url}')
-                    return 'public' if classify else None
+                    else:
+                        chunks = response.iter_content(65536)
+                        first = next(chunks, b'')
+                        if classify and not first.startswith(b'\x1f\x8b'):
+                            return 'private'
+                        try:
+                            size = _write_gitiles_archive(chunks, destination, first)
+                        except tarfile.TarError:
+                            if not authenticated:
+                                raise ValueError('Gitiles response is not a gzip archive.') from None
+                            raise ValueError('Git id or token is incorrect, or the repository may be private.') from None
+                        auth_label = 'HTTP Basic' if authenticated else 'none'
+                        logger.info(
+                            f'[Git download] success host={host} authentication={auth_label} '
+                            f'bytes={size} url={log_url}')
+                        return 'public' if classify else None
+                if probe_404:
+                    return 'private' if _host_has_gitiles(session.get, host) else 'unsupported'
             raise ValueError('Too many Gitiles archive redirects.')
     except requests.RequestException:
         # Do not propagate server response text or request credentials into scanner logs.
@@ -363,13 +416,18 @@ def _git_access(host, repo, ref):
         return 'private' if _github_archive_is_private(repo, ref) else 'public'
     url = f'https://{host}/plugins/gitiles/{quote(repo, safe="/")}/+archive/{quote(ref, safe="/")}.tar.gz'
     try:
-        with requests.get(url, auth=_noop_auth, stream=True, allow_redirects=False, timeout=(15, 30)) as response:
-            if response.status_code == 404:
-                return 'unsupported'
-            if response.status_code == 200:
-                prefix = next(response.iter_content(2), b'')
-                return 'public' if prefix.startswith(b'\x1f\x8b') else 'private'
-            return 'private'
+        for _ in range(6):
+            with requests.get(url, auth=_noop_auth, stream=True,
+                              allow_redirects=False, timeout=(15, 30)) as response:
+                target = _gitiles_redirect_target(url, host, response)
+                if target:
+                    url = target
+                    continue
+                prefix = b''
+                if response.status_code == 200:
+                    prefix = next(response.iter_content(2), b'')
+                return _anonymous_gitiles_access(response.status_code, host, requests.get, prefix)
+        raise ValueError('Too many Gitiles archive redirects.')
     except requests.RequestException:
         raise ValueError(f'Could not check Git dependency https://{host}/{repo}.') from None
 
@@ -390,6 +448,7 @@ def _reject_private_git_without_credentials(input_dir):
 
 @contextmanager
 def gitiles_pub_dependencies(input_dir):
+    _gitiles_host_cache.clear()
     credentials = gitiles_credentials.get()
     if credentials is None:
         _reject_private_git_without_credentials(input_dir)
