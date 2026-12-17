@@ -13,6 +13,7 @@ from collections import defaultdict
 from fosslight_util.set_log import init_log
 import fosslight_util.constant as constant
 from fosslight_dependency._analyze_dependency import analyze_dependency
+from fosslight_dependency._gitiles_auth import gitiles_auth
 from fosslight_util.output_format import check_output_formats_v2, write_output_file
 from fosslight_util.cover import dump_result_log
 from fosslight_util.time import current_timestamp_utc, format_running_time, timestamp_for_filename
@@ -279,7 +280,29 @@ def print_package_info(pm, log_lines, status='', base_dir=''):
 def run_dependency_scanner(package_manager='', input_dir='', output_dir_file='', pip_activate_cmd='',
                            pip_deactivate_cmd='', output_custom_dir='', app_name=const.default_app_name,
                            github_token='', formats=None, direct=True, path_to_exclude=None, graph_path='',
-                           graph_size=(600, 600), recursive=False, all_exclude_mode=(), runtime_config=''):
+                           graph_size=(600, 600), recursive=False, all_exclude_mode=(), runtime_config='',
+                           git_id='', git_token=''):
+    token = git_token or github_token
+    git_token = token
+    github_token = token
+    if git_token and not git_id:
+        git_id = 'oauth2'
+    if not git_token:
+        return _run_dependency_scanner(
+            package_manager, input_dir, output_dir_file, pip_activate_cmd, pip_deactivate_cmd,
+            output_custom_dir, app_name, github_token, formats, direct, path_to_exclude, graph_path,
+            graph_size, recursive, all_exclude_mode, runtime_config)
+    with gitiles_auth((git_id, git_token)):
+        return _run_dependency_scanner(
+            package_manager, input_dir, output_dir_file, pip_activate_cmd, pip_deactivate_cmd,
+            output_custom_dir, app_name, github_token, formats, direct, path_to_exclude, graph_path,
+            graph_size, recursive, all_exclude_mode, runtime_config)
+
+
+def _run_dependency_scanner(package_manager='', input_dir='', output_dir_file='', pip_activate_cmd='',
+                            pip_deactivate_cmd='', output_custom_dir='', app_name=const.default_app_name,
+                            github_token='', formats=None, direct=True, path_to_exclude=None, graph_path='',
+                            graph_size=(600, 600), recursive=False, all_exclude_mode=(), runtime_config=''):
     formats = [] if formats is None else formats
     path_to_exclude = [] if path_to_exclude is None else path_to_exclude
 
