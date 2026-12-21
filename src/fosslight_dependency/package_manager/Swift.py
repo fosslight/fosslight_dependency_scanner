@@ -177,7 +177,7 @@ class Swift(PackageManager):
             )
 
             purl_dict[f'{oss_origin_name}({oss_item.version})'] = dep_item.purl
-            oss_item.license = get_github_license(github_client, github_repo)
+            oss_item.license = get_github_license(github_client, '/'.join(github_repo.split('/')[-2:]))
 
             if self.direct_dep and len(self.direct_dep_list) > 0:
                 if oss_origin_name in self.direct_dep_list:
