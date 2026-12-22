@@ -181,8 +181,9 @@ class Swift(PackageManager):
             host = repo_parts[0].rsplit('@', 1)[-1].split(':', 1)[0].lower()
             if host.startswith('www.'):
                 host = host[4:]
-            # A host is present for URL and SCP homepages; the fallback yields exactly owner/repo.
-            if len(repo_parts) == 2 or host == 'github.com':
+            # URL and SCP homepages carry a host; the fallback is hostless owner/repo.
+            has_host = bool(urlparse(oss_item.homepage).netloc) or ':' in oss_item.homepage
+            if host == 'github.com' or (len(repo_parts) == 2 and not has_host):
                 oss_item.license = get_github_license(github_client, '/'.join(repo_parts[-2:]))
             else:
                 oss_item.license = ''
