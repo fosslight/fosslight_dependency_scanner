@@ -37,45 +37,34 @@ def analyze_dependency(package_manager_name, input_dir, output_dir, pip_activate
     ret = True
     package_dep_item_list = []
     cover_comment = ''
-    npm_fallback_to_yarn = False
-
-    if package_manager_name == const.PYPI:
-        package_manager = Pypi(input_dir, output_dir, pip_activate_cmd, pip_deactivate_cmd)
-    elif package_manager_name == const.NPM:
-        package_manager = Npm(input_dir, output_dir)
-        npm_fallback_to_yarn = True
-    elif package_manager_name == const.YARN:
-        package_manager = Yarn(input_dir, output_dir)
-    elif package_manager_name == const.MAVEN:
-        package_manager = Maven(input_dir, output_dir, output_custom_dir)
-    elif package_manager_name == const.GRADLE:
-        package_manager = Gradle(input_dir, output_dir, output_custom_dir)
-    elif package_manager_name == const.PUB:
-        package_manager = Pub(input_dir, output_dir)
-    elif package_manager_name == const.COCOAPODS:
-        package_manager = Cocoapods(input_dir, output_dir)
-    elif package_manager_name == const.ANDROID:
-        package_manager = Android(input_dir, output_dir, app_name)
-    elif package_manager_name == const.SWIFT:
-        package_manager = Swift(input_dir, output_dir, github_token)
-    elif package_manager_name == const.CARTHAGE:
-        package_manager = Carthage(input_dir, output_dir, github_token)
-    elif package_manager_name == const.GO:
-        package_manager = Go(input_dir, output_dir)
-    elif package_manager_name == const.NUGET:
-        package_manager = Nuget(input_dir, output_dir)
-    elif package_manager_name == const.HELM:
-        package_manager = Helm(input_dir, output_dir)
-    elif package_manager_name == const.UNITY:
-        package_manager = Unity(input_dir, output_dir)
-    elif package_manager_name == const.CARGO:
-        package_manager = Cargo(input_dir, output_dir)
-    elif package_manager_name == const.PNPM:
-        package_manager = Pnpm(input_dir, output_dir)
+    constructors = {
+        const.PYPI: (Pypi, (pip_activate_cmd, pip_deactivate_cmd)),
+        const.NPM: (Npm, ()),
+        const.YARN: (Yarn, ()),
+        const.MAVEN: (Maven, (output_custom_dir,)),
+        const.GRADLE: (Gradle, (output_custom_dir,)),
+        const.PUB: (Pub, ()),
+        const.COCOAPODS: (Cocoapods, ()),
+        const.ANDROID: (Android, (app_name,)),
+        const.SWIFT: (Swift, (github_token,)),
+        const.CARTHAGE: (Carthage, (github_token,)),
+        const.GO: (Go, ()),
+        const.NUGET: (Nuget, ()),
+        const.HELM: (Helm, ()),
+        const.UNITY: (Unity, ()),
+        const.CARGO: (Cargo, ()),
+        const.PNPM: (Pnpm, ()),
+    }
+    # Preserve equality-based lookup for string-like and unhashable API inputs.
+    for manager_name, (manager_class, extra_args) in constructors.items():
+        if package_manager_name == manager_name:
+            break
     else:
         logger.error(f"Not supported package manager name: {package_manager_name}")
         ret = False
         return ret, package_dep_item_list, cover_comment, package_manager_name
+
+    package_manager = manager_class(input_dir, output_dir, *extra_args)
 
     if runtime_config:
         package_manager.set_runtime_config(runtime_config)
@@ -90,7 +79,7 @@ def analyze_dependency(package_manager_name, input_dir, output_dir, pip_activate
     if ret and isinstance(manifest_file_name, list):
         manifest_file_name[:] = list(package_manager.manifest_file_name)
 
-    if not ret and npm_fallback_to_yarn:
+    if not ret and manager_name == const.NPM:
         logger.warning("Npm analysis failed. Attempting to use Yarn as fallback...")
         del package_manager
         package_manager = Yarn(input_dir, output_dir)

@@ -10,6 +10,7 @@ import warnings
 import logging
 import fosslight_dependency.constant as const
 from collections import defaultdict
+from contextlib import nullcontext
 from fosslight_util.set_log import init_log
 import fosslight_util.constant as constant
 from fosslight_dependency._analyze_dependency import analyze_dependency
@@ -203,19 +204,13 @@ def find_package_manager(input_dir, path_to_exclude=None, manifest_file_name=Non
     # both npm and yarn are detected, check which one to use based on lock file
     if 'npm' in found_package_manager.keys() and 'yarn' in found_package_manager.keys():
         # Remove npm from directories where yarn.lock exists
-        dirs_to_remove_from_npm = []
         for yarn_dir in found_package_manager['yarn'].keys():
-            if yarn_dir in found_package_manager['npm']:
-                dirs_to_remove_from_npm.append(yarn_dir)
-
-        for dir_to_remove in dirs_to_remove_from_npm:
-            del found_package_manager['npm'][dir_to_remove]
+            found_package_manager['npm'].pop(yarn_dir, None)
 
         # If npm has no directories left, remove it entirely
         if not found_package_manager['npm']:
             del found_package_manager['npm']
 
-    found_package_manager_bk = found_package_manager
     if 'gradle' in found_package_manager and 'android' in found_package_manager:
         for d in found_package_manager['gradle'].keys() & found_package_manager['android'].keys():
             gradle_ret = False
@@ -238,14 +233,13 @@ def find_package_manager(input_dir, path_to_exclude=None, manifest_file_name=Non
                     logger.warning(f"Cannot open {build_file}: {e}")
 
             if gradle_ret and not android_ret:
-                found_package_manager_bk["android"].pop(d, None)
+                found_package_manager["android"].pop(d, None)
             elif not gradle_ret and android_ret:
-                found_package_manager_bk["gradle"].pop(d, None)
+                found_package_manager["gradle"].pop(d, None)
 
-    found_package_manager_bk = {
+    found_package_manager = {
         k: v for k, v in found_package_manager.items() if not ((isinstance(v, dict) and not v) or (isinstance(v, list) and not v))
     }
-    found_package_manager = found_package_manager_bk
 
     if len(found_package_manager) >= 1:
         log_lines = [f"\nDetected Manifest Files automatically\nAnalyzed path: {input_dir}"]
@@ -287,12 +281,8 @@ def run_dependency_scanner(package_manager='', input_dir='', output_dir_file='',
     github_token = token
     if git_token and not git_id:
         git_id = 'oauth2'
-    if not git_token:
-        return _run_dependency_scanner(
-            package_manager, input_dir, output_dir_file, pip_activate_cmd, pip_deactivate_cmd,
-            output_custom_dir, app_name, github_token, formats, direct, path_to_exclude, graph_path,
-            graph_size, recursive, all_exclude_mode, runtime_config)
-    with gitiles_auth((git_id, git_token)):
+    auth_context = gitiles_auth((git_id, git_token)) if git_token else nullcontext()
+    with auth_context:
         return _run_dependency_scanner(
             package_manager, input_dir, output_dir_file, pip_activate_cmd, pip_deactivate_cmd,
             output_custom_dir, app_name, github_token, formats, direct, path_to_exclude, graph_path,
@@ -328,21 +318,15 @@ def _run_dependency_scanner(package_manager='', input_dir='', output_dir_file=''
             while len(output_files) < len(output_extensions):
                 output_files.append(None)
             for i, output_extension in enumerate(output_extensions):
-                if formats:
-                    if formats[i].startswith('spdx'):
-                        output_files[i] = f"fosslight_spdx_dep_{_file_time}"
-                    elif formats[i].startswith('cyclonedx'):
-                        output_files[i] = f'fosslight_cyclonedx_dep_{_file_time}'
-                    else:
-                        if output_extension == _json_ext:
-                            output_files[i] = f"fosslight_opossum_dep_{_file_time}"
-                        else:
-                            output_files[i] = f"fosslight_report_dep_{_file_time}"
+                if formats and formats[i].startswith('spdx'):
+                    prefix = 'fosslight_spdx_dep'
+                elif formats and formats[i].startswith('cyclonedx'):
+                    prefix = 'fosslight_cyclonedx_dep'
+                elif output_extension == _json_ext:
+                    prefix = 'fosslight_opossum_dep'
                 else:
-                    if output_extension == _json_ext:
-                        output_files[i] = f"fosslight_opossum_dep_{_file_time}"
-                    else:
-                        output_files[i] = f"fosslight_report_dep_{_file_time}"
+                    prefix = 'fosslight_report_dep'
+                output_files[i] = f'{prefix}_{_file_time}'
     else:
         logger.error(msg)
         sys.exit(1)

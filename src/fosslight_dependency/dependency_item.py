@@ -10,6 +10,16 @@ from fosslight_util.oss_item import FileItem
 _logger = logging.getLogger(LOGGER_NAME)
 
 
+def _merge_dependency_values(current, value):
+    if not value:
+        return []
+    if not isinstance(value, list):
+        value = value.split(",")
+    values = [item.strip() for item in value if item and item.strip()]
+    current.extend(values)
+    return sorted(set(current))
+
+
 class DependencyItem(FileItem):
     def __init__(self):
         super().__init__("")
@@ -27,14 +37,7 @@ class DependencyItem(FileItem):
 
     @depends_on.setter
     def depends_on(self, value):
-        if not value:
-            self._depends_on = []
-        else:
-            if not isinstance(value, list):
-                value = value.split(",")
-            values = [item.strip() for item in value if item and item.strip()]
-            self._depends_on.extend(values)
-            self._depends_on = sorted(set(self._depends_on))
+        self._depends_on = _merge_dependency_values(self._depends_on, value)
 
     @property
     def depends_on_raw(self):
@@ -42,14 +45,7 @@ class DependencyItem(FileItem):
 
     @depends_on_raw.setter
     def depends_on_raw(self, value):
-        if not value:
-            self._depends_on_raw = []
-        else:
-            if not isinstance(value, list):
-                value = value.split(",")
-            values = [item.strip() for item in value if item and item.strip()]
-            self._depends_on_raw.extend(values)
-            self._depends_on_raw = sorted(set(self._depends_on_raw))
+        self._depends_on_raw = _merge_dependency_values(self._depends_on_raw, value)
 
     def get_print_array(self):
         items = []

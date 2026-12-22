@@ -100,9 +100,6 @@ class Npm(PackageManager):
         return True
 
     def start_license_checker(self):
-        ret = True
-        license_checker_cmd = f'license-checker --production --json --out {self.input_file_name}'
-        custom_path_option = ' --customPath '
         npm_install_cmd = 'npm install --production --ignore-scripts'
 
         if not os.path.isdir(node_modules):
@@ -114,10 +111,14 @@ class Npm(PackageManager):
                 logger.error(f"{npm_install_cmd} failed")
                 return False
 
-        # customized json file for obtaining specific items with license-checker
+        return self._run_license_checker()
+
+    def _run_license_checker(self):
+        ret = True
         self.make_custom_json(self.tmp_custom_json)
 
-        cmd = license_checker_cmd + custom_path_option + self.tmp_custom_json
+        cmd = (f'license-checker --production --json --out {self.input_file_name}'
+               f' --customPath {self.tmp_custom_json}')
         result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
         if result.returncode != 0:
             logger.error(f"It returns the error: {cmd}")
