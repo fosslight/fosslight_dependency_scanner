@@ -177,7 +177,16 @@ class Swift(PackageManager):
             )
 
             purl_dict[f'{oss_origin_name}({oss_item.version})'] = dep_item.purl
-            oss_item.license = get_github_license(github_client, github_repo)
+            repo_parts = github_repo.split('/')
+            host = repo_parts[0].rsplit('@', 1)[-1].split(':', 1)[0].lower()
+            if host.startswith('www.'):
+                host = host[4:]
+            # URL and SCP homepages carry a host; the fallback is hostless owner/repo.
+            has_host = bool(urlparse(oss_item.homepage).netloc) or ':' in oss_item.homepage
+            if host == 'github.com' or (len(repo_parts) == 2 and not has_host):
+                oss_item.license = get_github_license(github_client, '/'.join(repo_parts[-2:]))
+            else:
+                oss_item.license = ''
 
             if self.direct_dep and len(self.direct_dep_list) > 0:
                 if oss_origin_name in self.direct_dep_list:
