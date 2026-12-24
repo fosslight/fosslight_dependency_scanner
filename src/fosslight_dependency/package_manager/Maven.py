@@ -70,14 +70,15 @@ class Maven(PackageManager):
         if not os.path.isfile(self.input_file_name):
             pom_backup = 'pom.xml_backup'
 
-            ret = self.add_plugin_in_pom(pom_backup)
-            if ret:
-                ret_plugin = self.run_maven_plugin()
-                if ret_plugin:
-                    self.is_run_plugin = True
-
-            if os.path.isfile(pom_backup):
-                shutil.move(pom_backup, const.SUPPORT_PACKAGE.get(self.package_manager_name))
+            try:
+                ret = self.add_plugin_in_pom(pom_backup)
+                if ret:
+                    ret = self.run_maven_plugin()
+                    if ret:
+                        self.is_run_plugin = True
+            finally:
+                if os.path.isfile(pom_backup):
+                    shutil.move(pom_backup, const.SUPPORT_PACKAGE.get(self.package_manager_name))
         else:
             self.set_direct_dependencies(False)
 
