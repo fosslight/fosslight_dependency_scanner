@@ -45,9 +45,6 @@ class Yarn(Npm):
         return None
 
     def start_license_checker(self):
-        ret = True
-        license_checker_cmd = f'license-checker --production --json --out {self.input_file_name}'
-        custom_path_option = ' --customPath '
         node_modules = 'node_modules'
 
         if not shutil.which("yarn"):
@@ -99,19 +96,7 @@ class Yarn(Npm):
             else:
                 logger.info(f"Successfully executed {yarn_install_cmd}")
 
-        self.make_custom_json(self.tmp_custom_json)
-
-        cmd = license_checker_cmd + custom_path_option + self.tmp_custom_json
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-        if result.returncode != 0:
-            logger.error(f"It returns the error: {cmd}")
-            ret = False
-        else:
-            self.append_input_package_list_file(self.input_file_name)
-        if os.path.exists(self.tmp_custom_json):
-            os.remove(self.tmp_custom_json)
-
-        return ret
+        return self._run_license_checker()
 
     def parse_oss_information(self, f_name):
         with open(f_name, 'r', encoding='utf8') as json_file:

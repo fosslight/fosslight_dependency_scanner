@@ -1161,29 +1161,12 @@ class Pypi(PackageManager):
             if value:
                 merged_metadata[key] = value
 
-        classifier_values = core_metadata.get('classifier', []) or []
-        if isinstance(classifier_values, list):
-            normalized_classifiers = [c for c in classifier_values if isinstance(c, str) and c]
-            if normalized_classifiers:
-                merged_metadata['classifier'] = normalized_classifiers
-
-        license_file_values = core_metadata.get('license_file', []) or []
-        if isinstance(license_file_values, list):
-            normalized_license_files = [f for f in license_file_values if isinstance(f, str) and f]
-            if normalized_license_files:
-                merged_metadata['license_file'] = normalized_license_files
-
-        license_classifiers = core_metadata.get('license_classifiers', []) or []
-        if isinstance(license_classifiers, list):
-            normalized_classifiers = [c for c in license_classifiers if isinstance(c, str) and c]
-            if normalized_classifiers:
-                merged_metadata['license_classifiers'] = normalized_classifiers
-
-        detected = core_metadata.get('license_file_detected', []) or []
-        if isinstance(detected, list):
-            detected_names = [name for name in detected if isinstance(name, str) and name]
-            if detected_names:
-                merged_metadata['license_file_detected'] = detected_names
+        for key in ('classifier', 'license_file', 'license_classifiers', 'license_file_detected'):
+            values = core_metadata.get(key, []) or []
+            if isinstance(values, list):
+                names = [value for value in values if isinstance(value, str) and value]
+                if names:
+                    merged_metadata[key] = names
 
         return merged_metadata
 

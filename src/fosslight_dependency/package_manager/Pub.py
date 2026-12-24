@@ -87,22 +87,16 @@ class Pub(PackageManager):
                 source = pkg_info.get('source', '')
                 version = pkg_info.get('version', '')
                 dep_key = f"{pkg_name}({version})"
-                if source == 'path':
-                    if dep_key not in self.pkg_details or not self.pkg_details[dep_key].get('path', ''):
-                        desc = pkg_info.get('description', {})
-                        path = desc.get('path', '') if isinstance(desc, dict) else ''
-                        if dep_key not in self.pkg_details:
-                            self.pkg_details[dep_key] = {}
-                        self.pkg_details[dep_key]['source'] = 'path'
-                        self.pkg_details[dep_key]['path'] = path
-                elif source == 'git':
-                    if dep_key not in self.pkg_details or not self.pkg_details[dep_key].get('url', ''):
-                        desc = pkg_info.get('description', {})
-                        url = desc.get('url', '') if isinstance(desc, dict) else ''
-                        if dep_key not in self.pkg_details:
-                            self.pkg_details[dep_key] = {}
-                        self.pkg_details[dep_key]['source'] = 'git'
-                        self.pkg_details[dep_key]['url'] = url
+                if source not in ('path', 'git'):
+                    continue
+                field = 'path' if source == 'path' else 'url'
+                if dep_key in self.pkg_details and self.pkg_details[dep_key].get(field, ''):
+                    continue
+                desc = pkg_info.get('description', {})
+                value = desc.get(field, '') if isinstance(desc, dict) else ''
+                details = self.pkg_details.setdefault(dep_key, {})
+                details['source'] = source
+                details[field] = value
         except Exception as e:
             logger.debug(f'Failed to supplement pkg_details from pubspec.lock: {e}')
 
