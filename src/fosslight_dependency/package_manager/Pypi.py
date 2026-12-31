@@ -32,6 +32,7 @@ import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
 from fosslight_dependency._package_manager import PackageManager
 from fosslight_dependency._package_manager import get_url_to_purl, check_license_name
+from fosslight_dependency._package_manager import redact_url_credentials
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_util.oss_item import OssItem
 
@@ -48,11 +49,7 @@ _VENV_SUBPROCESS_TIMEOUT = 600
 # --extra-index-url/--index-url (see run_plugin), and pip echoes that URL in its error
 # messages. Mask them before the text reaches a log file or CI output.
 _SECRET_PATTERNS = (
-    # https://user:token@host -> https://user:***@host  (keep the user for diagnosis)
-    (re.compile(r'(?<=://)([^/\s:@]+):[^/\s@]+@'), r'\1:***@'),
-    # https://token@host -> https://***@host
-    (re.compile(r'(?<=://)[^/\s:@]+@'), '***@'),
-    # token=..., api_key: ..., password=...
+    # token=..., api_key: ..., password=...  (URL query values are masked by redact_url_credentials)
     (re.compile(r'((?:token|api[-_]?key|secret|password|passwd|pwd)["\']?\s*[=:]\s*)\S+',
                 re.IGNORECASE), r'\1***'),
     # Authorization: Bearer <value>
@@ -67,7 +64,7 @@ def redact_secrets(text):
     """Mask credentials in text that is about to be logged."""
     if not text:
         return text
-    text = str(text)
+    text = redact_url_credentials(str(text))
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
@@ -1744,7 +1741,7 @@ class Pypi(PackageManager):
     def _format_venv_exception(self, error):
         if isinstance(error, subprocess.TimeoutExpired):
             timeout = error.timeout if error.timeout is not None else _VENV_SUBPROCESS_TIMEOUT
-            return f'Timed out after {timeout}s creating the virtualenv.'
+            return f'Timed out after {timeout}s during virtualenv setup.'
         text = redact_secrets(str(error)).strip()
         return text or 'Failed to create virtualenv.'
 

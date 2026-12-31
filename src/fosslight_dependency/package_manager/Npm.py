@@ -20,6 +20,8 @@ from fosslight_util.oss_item import OssItem
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 node_modules = 'node_modules'
+_YARN_BERRY_SKIP_CODES = frozenset({'YN0000', 'YN0013'})
+_YARN_BERRY_ERROR_CODES = frozenset({'YN0001', 'YN0018', 'YN0028', 'YN0041'})
 
 
 def _parse_node_version(raw_version):
@@ -224,10 +226,12 @@ class Npm(PackageManager):
                 return redact_secrets(rest[len('notarget '):].strip())
             if lower.startswith('error '):
                 return redact_secrets(line[6:].strip())
-            berry_comment = self._yarn_berry_line_comment(line)
+            berry_code, berry_comment = self._yarn_berry_line_comment(line)
             if berry_comment:
                 berry_lower = berry_comment.lower()
-                if any(token in berry_lower for token in ('error', 'failed', 'forbidden', 'invalid')):
+                if berry_code in _YARN_BERRY_ERROR_CODES or any(
+                    token in berry_lower for token in ('error', 'failed', 'forbidden', 'invalid')
+                ):
                     if not berry_error_line:
                         berry_error_line = berry_comment
                 elif not berry_other_line:
@@ -263,10 +267,10 @@ class Npm(PackageManager):
     @staticmethod
     def _yarn_berry_line_comment(line):
         match = re.match(r'^(?:➤\s*)?(YN\d+):\s*(.*)$', line)
-        if not match or match.group(1) == 'YN0000':
-            return ''
+        if not match or match.group(1) in _YARN_BERRY_SKIP_CODES:
+            return '', ''
         message = match.group(2).lstrip('│└┌├─└▶╰× ').strip()
-        return message
+        return match.group(1), message
 
     @staticmethod
     def _get_npm_purl(package_name, version):

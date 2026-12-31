@@ -26,20 +26,26 @@ except Exception:
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 
-_URL_SECRET_PATTERNS = (
-    (re.compile(r'(?<=://)([^/\s:@]+):[^/\s@]+@'), r'\1:***@'),
-    (re.compile(r'(?<=://)[^/\s:@]+@'), '***@'),
+_URL_USERINFO_RE = re.compile(r'(?<=://)([^/\s:@]+)(?::([^/\s@]*))?@')
+_URL_QUERY_SECRET_RE = re.compile(
+    r'([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token)=)[^&\s]+',
+    re.IGNORECASE,
 )
 
 
+def _mask_url_userinfo(match):
+    user, password = match.group(1), match.group(2)
+    if password:
+        return f'{user}:***@'
+    return '***@'
+
+
 def redact_url_credentials(text):
-    """Mask URL userinfo before a failure reason is written to Cover Comment."""
+    """Mask URL userinfo and signed query values before Cover Comment or logs."""
     if not text:
         return text
-    text = str(text)
-    for pattern, replacement in _URL_SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
-    return text
+    text = _URL_USERINFO_RE.sub(_mask_url_userinfo, str(text))
+    return _URL_QUERY_SECRET_RE.sub(r'\1***', text)
 
 
 gradle_config = ['runtimeClasspath', 'runtime']
@@ -286,7 +292,9 @@ class PackageManager:
         try:
             result = self._run_command(cmd)
             if result.returncode != 0:
-                failure_output = (result.stderr or result.stdout or '').strip()
+                failure_output = redact_url_credentials(
+                    (result.stderr or result.stdout or '').strip()
+                )
                 logger.error(f'Cannot run Gradle task {" ".join(cmd)}: {failure_output}')
                 failure_comment = summarize_gradle_failure(
                     '\n'.join(part for part in (result.stderr, result.stdout) if part)
@@ -1004,6 +1012,19 @@ def summarize_gradle_failure(output):
             return redact_url_credentials(_format_project_java_requirement(message, output) or message)
     if generic:
         return redact_url_credentials(generic[0])
+    for line in lines:
+        cleaned = _clean_gradle_failure_message(line)
+        lower = cleaned.lower()
+        if (
+            lower.startswith('*')
+            or lower.startswith('failure')
+            or lower.startswith('build ')
+            or lower.startswith('caused by:')
+            or lower.startswith('warning')
+        ):
+            continue
+        if cleaned:
+            return redact_url_credentials(cleaned)
     return ''
 
 
