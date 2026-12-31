@@ -196,7 +196,7 @@ class PackageManager:
                     if java_ver < min_java_ver or (max_java_ver is not None and java_ver > max_java_ver):
                         self.set_cover_comment(
                             f'Gradle {gradle_ver[0]}.{gradle_ver[1]} requires {requirement_text}. '
-                            f'Current Java version is {java_ver}. Please check your Java version.'
+                            f'Current Java version is {java_ver}.'
                         )
                         return False
 
@@ -217,7 +217,7 @@ class PackageManager:
                 if java_ver < min_java_ver:
                     self.set_cover_comment(
                         f'Maven requires Java {min_java_ver} or higher. '
-                        f'Current Java version is {java_ver}. Please check your Java version.'
+                        f'Current Java version is {java_ver}.'
                     )
                     return False
 
@@ -270,7 +270,13 @@ class PackageManager:
         try:
             result = self._run_command(cmd)
             if result.returncode != 0:
-                logger.error(f'Cannot run Gradle task {" ".join(cmd)}: {result.stderr.strip()}')
+                failure_output = (result.stderr or result.stdout or '').strip()
+                logger.error(f'Cannot run Gradle task {" ".join(cmd)}: {failure_output}')
+                failure_comment = summarize_gradle_failure(
+                    '\n'.join(part for part in (result.stderr, result.stdout) if part)
+                )
+                if failure_comment:
+                    self.set_cover_comment(failure_comment)
                 return False
             if os.path.isfile(self.input_file_name):
                 logger.info(f'Generate output with {plugin_label} plugin.')
@@ -336,6 +342,8 @@ class PackageManager:
                     ret_task = False
                     self.set_direct_dependencies(False)
                     logger.warning('No gradlew file exists (Skip to find dependencies relationship.).')
+                    if not os.path.isfile(self.input_file_name):
+                        self.set_cover_comment('No gradlew file exists.')
                     if ret_plugin:
                         if self.package_manager_name == const.ANDROID:
                             logger.warning('Also it cannot run android-dependency-scanning plugin.')
@@ -889,6 +897,98 @@ def _normalize_java_major(raw_value):
             return int(text.split('.')[0])
         except ValueError:
             return None
+
+
+def _gradle_build_file_name(output):
+    match = re.search(r"Build file '([^']+)'", str(output))
+    if match:
+        return os.path.basename(match.group(1))
+    return 'build.gradle'
+
+
+def _format_project_java_requirement(message, output=''):
+    match = re.search(
+        r'Java\s+([0-9]+(?:\.[0-9]+)?)\s+required but\s+([0-9]+(?:\.[0-9]+)?)\s+found',
+        message,
+        re.IGNORECASE,
+    )
+    if not match:
+        return ''
+    required = _normalize_java_major(match.group(1))
+    current = _normalize_java_major(match.group(2))
+    if required is None or current is None:
+        return ''
+    return (
+        f'{_gradle_build_file_name(output)} requires Java {required}. '
+        f'Current Java version is {current}.'
+    )
+
+
+def _clean_gradle_failure_message(message):
+    message = str(message or '').strip()
+    if message.upper().startswith('ERROR:'):
+        message = message[6:].strip()
+    return message
+
+
+def _is_generic_gradle_progress(message):
+    lower = message.lower()
+    return (
+        (lower.startswith('task ') and lower.endswith(' failed'))
+        or lower.startswith('configure project')
+        or lower.startswith('run with --')
+    )
+
+
+def _gradle_what_went_wrong_lines(lines):
+    try:
+        start = lines.index('* What went wrong:') + 1
+    except ValueError:
+        return []
+    section = []
+    for line in lines[start:]:
+        if line.startswith('* ') and line.endswith(':'):
+            break
+        section.append(line)
+    return section
+
+
+def summarize_gradle_failure(output):
+    """Return the concrete Gradle error line for logs and Cover Comment."""
+    if not output:
+        return ''
+
+    lines = [line.strip() for line in str(output).splitlines() if line.strip()]
+    section = _gradle_what_went_wrong_lines(lines)
+    search_lines = section or lines
+    causes = []
+    generic = []
+    for line in search_lines:
+        if not line.startswith('>'):
+            continue
+        message = _clean_gradle_failure_message(line.lstrip('> '))
+        if not message:
+            continue
+        if _is_generic_gradle_progress(message):
+            generic.append(message)
+            continue
+        causes.append(message)
+
+    ordered = list(reversed(causes)) if section else causes
+    for message in ordered:
+        formatted = _format_project_java_requirement(message, output)
+        if formatted:
+            return formatted
+    if ordered:
+        return ordered[0]
+
+    if section:
+        message = _clean_gradle_failure_message(section[0].lstrip('> '))
+        if message and not message.startswith('*'):
+            return _format_project_java_requirement(message, output) or message
+    if generic:
+        return generic[0]
+    return ''
 
 
 def get_gradle_version_from_wrapper(input_dir):

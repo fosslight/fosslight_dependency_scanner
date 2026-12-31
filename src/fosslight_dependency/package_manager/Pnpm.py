@@ -231,16 +231,43 @@ class Pnpm(PackageManager):
                 oss_item.comment = optional_not_installed
                 oss_item.exclude = True
 
+    def _install_failure_comment(self, output, fallback):
+        resolve_line = ''
+        unauthorized = ''
+        fallback_line = ''
+        for raw_line in str(output or '').splitlines():
+            line = raw_line.strip().lstrip('│').lstrip('├─▶').lstrip('╰─▶').lstrip('×').strip()
+            if not resolve_line and line.startswith('Failed to resolve ') and 'dependency tree' not in line:
+                resolve_line = line.rstrip('.')
+            if not unauthorized and 'Unauthorized - 401' in line:
+                unauthorized = 'Unauthorized - 401'
+            if not fallback_line and ('Unauthorized' in line or 'ERR_PNPM_' in line):
+                fallback_line = line
+        if resolve_line and unauthorized:
+            return f'{resolve_line}. {unauthorized}.'
+        return resolve_line or fallback_line or fallback
+
     def run_plugin(self):
         ret = True
+
+        if not shutil.which('pnpm'):
+            logger.warning('pnpm is not available on this system')
+            self.set_cover_comment('pnpm is not available on this system.')
+            return False
 
         pnpm_install_cmd = 'pnpm install -r --prod --ignore-scripts --ignore-pnpmfile'
         if os.path.isdir(node_modules) != 1:
             logger.info(f"node_modules directory is not existed. So it executes '{pnpm_install_cmd}'.")
             self.flag_tmp_node_modules = True
-            cmd_ret = subprocess.call(pnpm_install_cmd, shell=True)
-            if cmd_ret != 0:
+            result = subprocess.run(pnpm_install_cmd, shell=True, capture_output=True, text=True)
+            if result.returncode != 0:
                 logger.error(f"{pnpm_install_cmd} returns an error")
+                self.set_cover_comment(
+                    self._install_failure_comment(
+                        '\n'.join(part for part in (result.stderr, result.stdout) if part),
+                        f'{pnpm_install_cmd} failed',
+                    )
+                )
                 ret = False
         if ret:
             project_cmd = 'pnpm ls -r --depth -1 -P --json'

@@ -49,6 +49,7 @@ class Yarn(Npm):
 
         if not shutil.which("yarn"):
             logger.warning("Yarn is not available on this system")
+            self.set_cover_comment("Yarn is not available on this system.")
             return False
 
         self.detect_yarn_version()
@@ -72,6 +73,8 @@ class Yarn(Npm):
                 logger.info("Detected Yarn Berry with PnP mode")
 
         if not os.path.isdir(node_modules):
+            if not self._check_node_engine():
+                return False
             logger.info("node_modules directory does not exist.")
             self.flag_tmp_node_modules = True
 
@@ -90,6 +93,7 @@ class Yarn(Npm):
             result = subprocess.run(yarn_install_cmd, shell=True, capture_output=True, text=True, env=yarn_install_env)
             if result.returncode != 0:
                 logger.error(f"{yarn_install_cmd} failed")
+                self.set_cover_comment(self._install_failure_comment(result, f'{yarn_install_cmd} failed'))
                 if is_pnp_mode:
                     logger.error("Yarn Berry PnP mode detected. Consider setting 'nodeLinker: node-modules' in .yarnrc.yml")
                 return False
