@@ -259,16 +259,22 @@ class Pnpm(PackageManager):
         if os.path.isdir(node_modules) != 1:
             logger.info(f"node_modules directory is not existed. So it executes '{pnpm_install_cmd}'.")
             self.flag_tmp_node_modules = True
-            result = subprocess.run(pnpm_install_cmd, shell=True, capture_output=True, text=True)
-            if result.returncode != 0:
+            try:
+                result = subprocess.run(pnpm_install_cmd, shell=True, capture_output=True, text=True)
+            except UnicodeDecodeError:
                 logger.error(f"{pnpm_install_cmd} returns an error")
-                self.set_cover_comment(
-                    self._install_failure_comment(
-                        '\n'.join(part for part in (result.stderr, result.stdout) if part),
-                        f'{pnpm_install_cmd} failed',
-                    )
-                )
+                self.set_cover_comment(f'{pnpm_install_cmd} failed')
                 ret = False
+            else:
+                if result.returncode != 0:
+                    logger.error(f"{pnpm_install_cmd} returns an error")
+                    self.set_cover_comment(
+                        self._install_failure_comment(
+                            '\n'.join(part for part in (result.stderr, result.stdout) if part),
+                            f'{pnpm_install_cmd} failed',
+                        )
+                    )
+                    ret = False
         if ret:
             project_cmd = 'pnpm ls -r --depth -1 -P --json'
             ret_txt = subprocess.check_output(project_cmd, text=True, shell=True)

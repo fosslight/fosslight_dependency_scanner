@@ -41,6 +41,7 @@ def redact_url_credentials(text):
         text = pattern.sub(replacement, text)
     return text
 
+
 gradle_config = ['runtimeClasspath', 'runtime']
 android_config = ['releaseRuntimeClasspath']
 ASKALONO_THRESHOLD = 0.7

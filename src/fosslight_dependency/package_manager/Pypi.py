@@ -1741,6 +1741,13 @@ class Pypi(PackageManager):
             return f'{message}\n{detail}'
         return message
 
+    def _format_venv_exception(self, error):
+        if isinstance(error, subprocess.TimeoutExpired):
+            timeout = error.timeout if error.timeout is not None else _VENV_SUBPROCESS_TIMEOUT
+            return f'Timed out after {timeout}s creating the virtualenv.'
+        text = redact_secrets(str(error)).strip()
+        return text or 'Failed to create virtualenv.'
+
     def run_plugin(self):
         """Prefer lockfile analysis; inspect an installation only as a fallback."""
         uv_lock_path = os.path.join(self.input_dir, 'uv.lock')
@@ -1869,7 +1876,10 @@ class Pypi(PackageManager):
             # err_msg may also come from an exception carrying the command line,
             # which can embed the private index credentials.
             logger.error(f"Failed to create virtualenv: {redact_secrets(err_msg)}")
-            self.set_cover_comment(self._format_install_failure(err_msg))
+            if isinstance(err_msg, BaseException):
+                self.set_cover_comment(self._format_venv_exception(err_msg))
+            else:
+                self.set_cover_comment(self._format_install_failure(err_msg))
 
         return ret
 
