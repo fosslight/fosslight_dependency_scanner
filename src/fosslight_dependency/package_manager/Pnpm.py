@@ -11,7 +11,7 @@ import shutil
 import yaml
 import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
-from fosslight_dependency._package_manager import PackageManager
+from fosslight_dependency._package_manager import PackageManager, redact_url_credentials
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_dependency.package_manager.Npm import Npm, check_multi_license
 from fosslight_util.oss_item import OssItem
@@ -244,8 +244,8 @@ class Pnpm(PackageManager):
             if not fallback_line and ('Unauthorized' in line or 'ERR_PNPM_' in line):
                 fallback_line = line
         if resolve_line and unauthorized:
-            return f'{resolve_line}. {unauthorized}.'
-        return resolve_line or fallback_line or fallback
+            return redact_url_credentials(f'{resolve_line}. {unauthorized}.')
+        return redact_url_credentials(resolve_line or fallback_line or fallback)
 
     def run_plugin(self):
         ret = True

@@ -81,6 +81,7 @@ def analyze_dependency(package_manager_name, input_dir, output_dir, pip_activate
 
     if not ret and manager_name == const.NPM:
         logger.warning("Npm analysis failed. Attempting to use Yarn as fallback...")
+        npm_failure_comment = package_manager.cover_comment
         del package_manager
         package_manager = Yarn(input_dir, output_dir)
         package_manager_name = const.YARN
@@ -95,6 +96,14 @@ def analyze_dependency(package_manager_name, input_dir, output_dir, pip_activate
             logger.info("Successfully switched to Yarn")
         else:
             logger.error("Yarn also failed")
+            if npm_failure_comment:
+                yarn_failure_comment = package_manager.cover_comment
+                if yarn_failure_comment and npm_failure_comment not in yarn_failure_comment:
+                    package_manager.cover_comment = (
+                        npm_failure_comment + '\n' + yarn_failure_comment
+                    )
+                elif not yarn_failure_comment:
+                    package_manager.cover_comment = npm_failure_comment
 
     if ret:
         if direct:

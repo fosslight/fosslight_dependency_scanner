@@ -1690,6 +1690,8 @@ class Pypi(PackageManager):
     def _failed_package_from_error(self, text):
         patterns = (
             r"Failed to build '([^']+)'",
+            r"Failed building wheel for ([^\s]+)",
+            r"Failed to build ([^\s']+)",
             r"Could not find a version that satisfies the requirement ([^\s\(]+)",
             r"No matching distribution found for ([^\s]+)",
             r"Failed to install ([^\s]+)",

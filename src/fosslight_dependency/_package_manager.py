@@ -26,6 +26,21 @@ except Exception:
 
 logger = logging.getLogger(constant.LOGGER_NAME)
 
+_URL_SECRET_PATTERNS = (
+    (re.compile(r'(?<=://)([^/\s:@]+):[^/\s@]+@'), r'\1:***@'),
+    (re.compile(r'(?<=://)[^/\s:@]+@'), '***@'),
+)
+
+
+def redact_url_credentials(text):
+    """Mask URL userinfo before a failure reason is written to Cover Comment."""
+    if not text:
+        return text
+    text = str(text)
+    for pattern, replacement in _URL_SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
 gradle_config = ['runtimeClasspath', 'runtime']
 android_config = ['releaseRuntimeClasspath']
 ASKALONO_THRESHOLD = 0.7
@@ -978,16 +993,16 @@ def summarize_gradle_failure(output):
     for message in ordered:
         formatted = _format_project_java_requirement(message, output)
         if formatted:
-            return formatted
+            return redact_url_credentials(formatted)
     if ordered:
-        return ordered[0]
+        return redact_url_credentials(ordered[0])
 
     if section:
         message = _clean_gradle_failure_message(section[0].lstrip('> '))
         if message and not message.startswith('*'):
-            return _format_project_java_requirement(message, output) or message
+            return redact_url_credentials(_format_project_java_requirement(message, output) or message)
     if generic:
-        return generic[0]
+        return redact_url_credentials(generic[0])
     return ''
 
 

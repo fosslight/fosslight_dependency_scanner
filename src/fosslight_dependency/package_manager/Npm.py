@@ -15,6 +15,7 @@ import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
 from fosslight_dependency._package_manager import PackageManager
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
+from fosslight_dependency.package_manager.Pypi import redact_secrets
 from fosslight_util.oss_item import OssItem
 
 logger = logging.getLogger(constant.LOGGER_NAME)
@@ -128,7 +129,10 @@ def node_version_satisfies(current_version, engines_range):
         # Keep ">= 18" as one clause instead of splitting the operator from the version.
         normalized = re.sub(r'(>=|<=|>|<|=|\^|~)\s+', r'\1', or_part)
         clauses = [item for item in normalized.strip().split() if item]
-        if clauses and all(_node_clause_satisfies(version, clause) for clause in clauses):
+        # npm treats an empty || alternative as a wildcard.
+        if not clauses:
+            return True
+        if all(_node_clause_satisfies(version, clause) for clause in clauses):
             return True
     return False
 
@@ -209,15 +213,26 @@ class Npm(PackageManager):
         preferred_line = ''
         npm_error_line = ''
         url_line = ''
+        berry_error_line = ''
+        berry_other_line = ''
         for raw_line in output.splitlines():
             line = raw_line.strip()
             lower = line.lower()
             rest = self._npm_error_rest(line)
             rest_lower = rest.lower()
             if rest_lower.startswith('notarget '):
-                return rest[len('notarget '):].strip()
+                return redact_secrets(rest[len('notarget '):].strip())
             if lower.startswith('error '):
-                return line[6:].strip()
+                return redact_secrets(line[6:].strip())
+            berry_comment = self._yarn_berry_line_comment(line)
+            if berry_comment:
+                berry_lower = berry_comment.lower()
+                if any(token in berry_lower for token in ('error', 'failed', 'forbidden', 'invalid')):
+                    if not berry_error_line:
+                        berry_error_line = berry_comment
+                elif not berry_other_line:
+                    berry_other_line = berry_comment
+                continue
             if not rest:
                 continue
             if (
@@ -236,8 +251,22 @@ class Npm(PackageManager):
                 continue
             if not npm_error_line:
                 npm_error_line = cleaned or rest
-        comment = preferred_line or npm_error_line or self._strip_npm_error_url(url_line)
-        return comment or fallback
+        comment = (
+            preferred_line
+            or npm_error_line
+            or berry_error_line
+            or berry_other_line
+            or self._strip_npm_error_url(url_line)
+        )
+        return redact_secrets(comment or fallback)
+
+    @staticmethod
+    def _yarn_berry_line_comment(line):
+        match = re.match(r'^(?:➤\s*)?(YN\d+):\s*(.*)$', line)
+        if not match or match.group(1) == 'YN0000':
+            return ''
+        message = match.group(2).lstrip('│└┌├─└▶╰× ').strip()
+        return message
 
     @staticmethod
     def _get_npm_purl(package_name, version):
