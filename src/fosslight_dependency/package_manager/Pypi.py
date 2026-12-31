@@ -32,6 +32,7 @@ import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
 from fosslight_dependency._package_manager import PackageManager
 from fosslight_dependency._package_manager import get_url_to_purl, check_license_name
+from fosslight_dependency._package_manager import redact_url_credentials
 from fosslight_dependency.dependency_item import DependencyItem, change_dependson_to_purl
 from fosslight_util.oss_item import OssItem
 
@@ -39,8 +40,6 @@ logger = logging.getLogger(constant.LOGGER_NAME)
 
 MAX_WHEEL_SIZE = 100 * 1024 * 1024
 MAX_LICENSE_MEMBER_BYTES = 1024 * 1024
-
-MAX_ERR_OUTPUT_CHARS = 2000
 
 # Hard cap for nested venv/pip/pipdeptree calls. Resolvers, builds, and network
 # stalls must not block dependency analysis or CI indefinitely.
@@ -50,11 +49,7 @@ _VENV_SUBPROCESS_TIMEOUT = 600
 # --extra-index-url/--index-url (see run_plugin), and pip echoes that URL in its error
 # messages. Mask them before the text reaches a log file or CI output.
 _SECRET_PATTERNS = (
-    # https://user:token@host -> https://user:***@host  (keep the user for diagnosis)
-    (re.compile(r'(?<=://)([^/\s:@]+):[^/\s@]+@'), r'\1:***@'),
-    # https://token@host -> https://***@host
-    (re.compile(r'(?<=://)[^/\s:@]+@'), '***@'),
-    # token=..., api_key: ..., password=...
+    # token=..., api_key: ..., password=...  (URL query values are masked by redact_url_credentials)
     (re.compile(r'((?:token|api[-_]?key|secret|password|passwd|pwd)["\']?\s*[=:]\s*)\S+',
                 re.IGNORECASE), r'\1***'),
     # Authorization: Bearer <value>
@@ -69,7 +64,7 @@ def redact_secrets(text):
     """Mask credentials in text that is about to be logged."""
     if not text:
         return text
-    text = str(text)
+    text = redact_url_credentials(str(text))
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
@@ -119,8 +114,6 @@ def describe_venv_failure(cmd_ret):
     if raw:
         stderr_text = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
         stderr_text = redact_secrets(stderr_text.strip())
-        if len(stderr_text) > MAX_ERR_OUTPUT_CHARS:
-            stderr_text = '...\n' + stderr_text[-MAX_ERR_OUTPUT_CHARS:]
 
     if cmd_ret.returncode != 0:
         msg = f"return code({cmd_ret.returncode})"
@@ -1633,6 +1626,125 @@ class Pypi(PackageManager):
         self.set_manifest_file(['uv.lock'])
         return True
 
+    def _python_version_label(self):
+        info = sys.version_info
+        return f'{info.major}.{info.minor}'
+
+    def _read_requirement_lines(self, requirements_path):
+        try:
+            with open(requirements_path, encoding='utf-8') as req_file:
+                raw_lines = req_file.readlines()
+        except OSError as e:
+            logger.debug(f'Failed to read {requirements_path}: {e}')
+            return []
+
+        lines = []
+        pending = ''
+        for raw_line in raw_lines:
+            line = raw_line.split('#', 1)[0].strip()
+            if pending:
+                line = f'{pending} {line}'.strip()
+                pending = ''
+            if line.endswith('\\'):
+                pending = line[:-1].strip()
+                continue
+            if line:
+                lines.append(line)
+        if pending:
+            lines.append(pending)
+        return lines
+
+    def _pinned_requirements(self):
+        requirements_path = os.path.join(self.input_dir, 'requirements.txt')
+        if not os.path.isfile(requirements_path):
+            return []
+
+        pinned = []
+        for line in self._read_requirement_lines(requirements_path):
+            if line.startswith('-'):
+                continue
+            try:
+                requirement = Requirement(line)
+            except InvalidRequirement:
+                continue
+            if requirement.marker is not None and not requirement.marker.evaluate():
+                continue
+            exact_versions = [
+                spec.version for spec in requirement.specifier
+                if spec.operator == '==' and '*' not in spec.version
+            ]
+            if len(exact_versions) == 1:
+                pinned.append((requirement.name, exact_versions[0]))
+        return pinned
+
+    def _pinned_requirement_text(self, package_name):
+        normalized = self._normalize_package_name(package_name)
+        for name, version in self._pinned_requirements():
+            if self._normalize_package_name(name) == normalized:
+                return f'{name}=={version}'
+        return package_name
+
+    def _failed_package_from_error(self, text):
+        patterns = (
+            r"Failed to build '([^']+)'",
+            r"Failed building wheel for ([^\s]+)",
+            r"Failed to build ([^\s']+)",
+            r"Could not find a version that satisfies the requirement ([^\s\(]+)",
+            r"No matching distribution found for ([^\s]+)",
+            r"Failed to install ([^\s]+)",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, text)
+            if match:
+                return match.group(1).strip().rstrip('.')
+        return ''
+
+    def _install_failure_detail(self, text):
+        pkg_config_names = []
+        for name in re.findall(r"pkg-config --exists ([^\s']+)", text):
+            if name not in pkg_config_names:
+                pkg_config_names.append(name)
+        if pkg_config_names:
+            return 'pkg-config could not find ' + '/'.join(pkg_config_names) + '.'
+
+        match = re.search(
+            r'Could not find a version that satisfies the requirement ([^\n]+)',
+            text,
+        )
+        if match:
+            requirement = match.group(1).split(' (from ')[0].strip().rstrip('.')
+            return f'Could not find a version that satisfies the requirement {requirement}.'
+
+        for line in reversed(text.splitlines()):
+            stripped = strip_ansi(line).strip()
+            if stripped.upper().startswith('ERROR:'):
+                return stripped[6:].strip()
+        return ''
+
+    def _format_install_failure(self, err_msg):
+        text = strip_ansi(redact_secrets(str(err_msg or '')))
+        package_name = self._failed_package_from_error(text)
+        if package_name and '==' not in package_name:
+            package_name = self._pinned_requirement_text(package_name)
+        if not package_name:
+            package_name = 'Python packages'
+
+        message = (
+            f'Failed to install {package_name}. '
+            f'Current Python version is {self._python_version_label()}.'
+        )
+        detail = self._install_failure_detail(text)
+        if detail:
+            return f'{message}\n{detail}'
+        return message
+
+    def _format_venv_exception(self, error):
+        if isinstance(error, subprocess.TimeoutExpired):
+            timeout = error.timeout if error.timeout is not None else _VENV_SUBPROCESS_TIMEOUT
+            return f'Timed out after {timeout}s during virtualenv setup.'
+        text = redact_secrets(str(error)).strip()
+        return text or 'Failed to create virtualenv.'
+
     def run_plugin(self):
         """Prefer lockfile analysis; inspect an installation only as a fallback."""
         uv_lock_path = os.path.join(self.input_dir, 'uv.lock')
@@ -1761,6 +1873,10 @@ class Pypi(PackageManager):
             # err_msg may also come from an exception carrying the command line,
             # which can embed the private index credentials.
             logger.error(f"Failed to create virtualenv: {redact_secrets(err_msg)}")
+            if isinstance(err_msg, BaseException):
+                self.set_cover_comment(self._format_venv_exception(err_msg))
+            else:
+                self.set_cover_comment(self._format_install_failure(err_msg))
 
         return ret
 

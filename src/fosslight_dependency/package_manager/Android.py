@@ -39,6 +39,19 @@ class Android(PackageManager):
         self.gradle_cache_preexisted = os.path.isdir(self.gradle_cache_dir)
         self.append_input_package_list_file(self.input_file_name)
 
+    def run_plugin(self):
+        app_dir = os.path.join(self.input_dir, self.app_name)
+        if (
+            self.app_name == const.default_app_name
+            and not os.path.isdir(app_dir)
+            and not self.input_file_preexisted
+        ):
+            self.set_cover_comment(
+                'No app directory exists. Use -n to specify the Android module.'
+            )
+            return False
+        return super().run_plugin()
+
     def _get_absolute_input_path(self):
         """Resolve input_file_name to an absolute path anchored at input_dir.
 

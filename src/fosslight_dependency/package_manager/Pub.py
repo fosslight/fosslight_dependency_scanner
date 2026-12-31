@@ -9,6 +9,7 @@ import json
 import re
 import yaml
 import subprocess
+import shutil
 from pathlib import Path
 import fosslight_util.constant as constant
 import fosslight_dependency.constant as const
@@ -415,6 +416,11 @@ class Pub(PackageManager):
                     logger.info(f'Success to encode with {encode}.')
                     break
         else:
+            if not shutil.which("flutter"):
+                logger.warning("Flutter is not available on this system")
+                self.set_cover_comment("Flutter is not available on this system.")
+                self.restore_cwd()
+                return False
             try:
                 flutter_env = _flutter_command_env()
                 cmd = "flutter pub get"
